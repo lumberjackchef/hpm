@@ -182,10 +182,19 @@ Each write is one `BEGIN IMMEDIATE` … commit, and the retry wraps that whole
 unit. Taking the write lock up front means a lost race fails before any
 statement runs, so a retry restarts from a clean state; and if a statement
 fails part-way through, the rollback removes whatever it already wrote — a
-`memories` row never survives without its `memories_vec` row. Connections run
-WAL with `synchronous=NORMAL`: with `FULL`, commits fsync the WAL and hold the
-write lock for tens of milliseconds, which outlasts the retry budget once
-several writers compete.
+`memories` row never survives without its `memories_vec` row. The dedup lookup
+runs inside the same transaction, so two writers cannot both see "no neighbor"
+and insert near-duplicates. The helper refuses a connection that already has a
+transaction open (a SAVEPOINT cannot substitute: a write upgrading a pinned
+read snapshot fails `SQLITE_BUSY_SNAPSHOT` until the outer transaction ends),
+and a spent retry budget is not retried again by an enclosing `with_retry`.
+
+Writes that call an LLM (`conflict`, `decay --spot-check`) judge first and
+write afterwards, so the write lock is never held across a network round-trip.
+Connections run WAL with `synchronous=NORMAL` — only when WAL was actually
+reached, since NORMAL in rollback-journal mode opens a power-loss corruption
+window. With FULL, commits fsync the WAL and hold the write lock for tens of
+milliseconds, which outlasts the retry budget once several writers compete.
 
 ---
 
