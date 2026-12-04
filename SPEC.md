@@ -120,7 +120,7 @@ is the vector store.
           │  Tier 1: Hybrid Search                    │
           │    sqlite-vec (ANN) + FTS5 (BM25)         │
           │                                           │
-          │  Tier 2: Cross-encoder Reranker           │
+          │  Tier 2: Cross-encoder Reranker (optional) │
           │    sentence-transformers (transient)       │
           │                                           │
           │  Tier 3: Cited-Answer Synthesis            │
@@ -389,9 +389,10 @@ calling `memory-find` — future: automatic pre-injection from the wiki index.
   on demand when `hpm answer`, `hpm wiki compile` (also reached by `hpm wiki sync`)
   or the MCP `memory-find` tool is called, then unload. If the module is absent,
   fails to import, or the model cannot be loaded or scored, Tier 2 returns the raw
-  Tier 1 hybrid order and logs one warning per process; import and load failures
-  are sticky for the process, a failed scoring pass is retried on the next query.
-  Optional dependency: `pip install -e '.[reranker]'`.
+  Tier 1 hybrid order and logs one warning per reason. A missing/broken module
+  disables Tier 2 for the process (an install needs a restart); load and scoring
+  failures pause it for `RERANK_RETRY_SECONDS` (60s) and are retried after that,
+  never per request. Optional dependency: `pip install -e '.[reranker]'`.
 - **Consequences:** +Low baseline memory (~50MB without reranker). —200ms
   transient load penalty on first answer call per process.
 

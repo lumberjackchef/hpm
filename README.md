@@ -61,9 +61,10 @@ User query
 Tier 2 needs the `sentence-transformers` extra (`pip install -e '.[reranker]'`,
 or `hpm answer --no-rerank` to skip it deliberately). On a stock install it is
 off: recall answers from the Tier 1 hybrid order, and the first query logs one
-warning naming the install command for the running interpreter. It never fails
+warning naming the install command for the running interpreter. It does not fail
 the query — a missing extra, an unreachable model and a failed scoring pass all
-fall back to Tier 1.
+fall back to Tier 1. A missing/broken module stays off until the process
+restarts; a load or scoring failure pauses Tier 2 for 60s and is retried.
 
 ### Auto-Capture (Sidecar)
 
@@ -173,7 +174,7 @@ src/hpm/
     git_cli.py    `hpm wiki git <args>` CLI wrapper
     types.py      Frontmatter parsing, slugs, atomic write, index
 hpm_mcp_server.py  MCP server for AI agent integration
-tests/            pytest suite (147 tests)
+tests/            pytest suite (155 tests)
 ```
 
 ## Development
