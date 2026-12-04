@@ -453,7 +453,7 @@ def test_oversized_turn_is_truncated_before_summarizing(
     assert failures == {}
     assert cursor == {"s1": 2}
     assert len(calls) == 1
-    assert len(calls[0]) < sidecar.TURN_MAX_CHARS + 40
+    assert len(calls[0]) <= sidecar.TURN_MAX_CHARS, "the cap is the payload limit"
     assert "question with a huge log" in calls[0], "the head is kept"
     assert "LOGEND" in calls[0], "the tail is kept"
 
@@ -479,8 +479,11 @@ def test_turn_pairing_follows_message_ids_not_timestamps(
 def test_malformed_cursor_value_is_dropped_with_a_warning(
     tmp_path: Path, monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A non-integer position would exclude that session's messages forever."""
-    sidecar.CURSOR_FILE.write_text('{"s1": "2", "s2": 5}')
+    """Bad positions are dropped: a string excludes a session, an out-of-range
+    int raises inside the message query and aborts every poll."""
+    sidecar.CURSOR_FILE.write_text(
+        '{"s1": "2", "s2": 5, "s3": 100000000000000000000000000000, "s4": true}'
+    )
 
     with caplog.at_level(logging.WARNING, logger="hpm.sidecar"):
         cursor = sidecar._load_cursor()
@@ -510,3 +513,19 @@ def test_trail_failure_after_a_stored_memory_does_not_hold_the_cursor(
     assert failures == {}
     assert cursor == {"s1": 2}
     assert _memory_count() == 1, "the stored memory is not duplicated by a retry"
+
+
+def test_stale_failure_records_are_pruned_on_an_idle_poll(tmp_path: Path) -> None:
+    """Pruning happens on every poll, including one with nothing to capture."""
+    _state_db(sidecar.STATE_DB, [("s1", "Idle")], [])
+
+    now = 10_000.0
+    stale = now - sidecar.STALE_FAILURE_SECONDS - 1
+    failures = {
+        "gone": sidecar.Failure(attempts=3, retry_at=stale, error="x"),
+        "live": sidecar.Failure(attempts=3, retry_at=now - 60.0, error="y"),
+    }
+
+    sidecar._poll_once({}, failures, now=now)
+
+    assert set(failures) == {"live"}

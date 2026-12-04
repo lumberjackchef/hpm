@@ -104,8 +104,8 @@ failure rather than re-summarizing the turn (see §8).
 
 ### 8. Sidecar Capture Cursor
 
-The sidecar captures each user→assistant turn once, so its per-session cursor
-is **prefix-safe**: it advances past every turn that was captured (or
+The sidecar captures each user→assistant turn at most once per poll cycle, so
+its per-session cursor is **prefix-safe**: it advances past every turn that was captured (or
 deliberately skipped as too short) and stops in front of the first turn that
 failed. A failed capture is therefore retried on its own — the turns before it
 are never re-summarized, and the turns after it wait instead of being captured
@@ -120,6 +120,12 @@ failure by raising; the cursor rule keys on exactly that distinction. A turn
 longer than `TURN_MAX_CHARS` (20k) is truncated head-and-tail before
 summarization: a pasted log would otherwise be rejected by the provider on
 every attempt, which parks the session.
+
+Delivery is at-least-once across a hard crash: the memory is committed before
+the cursor is saved, so a kill in that window re-summarizes the turn on restart.
+Dedup collapses the memory row, but the provider call and the audit-trail line
+repeat. The cursor file is replaced atomically, so a torn write cannot move it
+backwards.
 
 Consecutive failures back off per session from 60s to 1800s, held in memory by
 the running poll loop, so an expired API key costs one request per window

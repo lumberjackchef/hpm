@@ -45,6 +45,10 @@ TURN_MAX_CHARS = 20_000
 # so a months-long daemon does not accumulate entries for dead sessions.
 STALE_FAILURE_SECONDS = RETRY_MAX_SECONDS * 48
 
+# SQLite's INTEGER range: a cursor value outside it raises OverflowError inside
+# the message query, which would abort every poll for every session.
+MAX_MESSAGE_ID = 2**63 - 1
+
 
 @dataclass(frozen=True)
 class Failure:
@@ -94,7 +98,7 @@ def _load_cursor() -> dict[str, int]:
     cursor = {
         str(sid): mid
         for sid, mid in data.items()
-        if isinstance(mid, int) and not isinstance(mid, bool)
+        if isinstance(mid, int) and not isinstance(mid, bool) and 0 <= mid <= MAX_MESSAGE_ID
     }
     if len(cursor) != len(data):
         logger.warning(
@@ -135,7 +139,8 @@ def get_latest_messages(
     """Fetch new user+assistant message pairs per-session since the last cursor.
 
     Tracks cursor per-session so fast sessions don't skip messages from
-    slower sessions. Returns messages ordered by session, then by timestamp.
+    slower sessions. Returns messages ordered by session, then by message id —
+    ids are what the cursor is keyed on, so a clock step cannot reorder them.
     """
     all_results: list[dict[str, Any]] = []
     sessions = conn.execute(
@@ -229,15 +234,18 @@ def capture_turn_to_memory(
     if len(turn_text) > TURN_MAX_CHARS:
         # Keep the head and the tail: a pasted log in the middle is exactly what
         # makes the provider reject the request, and rejecting it forever parks
-        # the session (see the retry budget above).
+        # the session (see the retry budget above). The marker is counted
+        # against the cap so TURN_MAX_CHARS is the payload limit, not a hint.
         logger.info(
             "truncating %d-char turn to %d for session %s",
             len(turn_text),
             TURN_MAX_CHARS,
             session_id,
         )
-        half = TURN_MAX_CHARS // 2
-        turn_text = turn_text[:half] + "\n[... truncated ...]\n" + turn_text[-half:]
+        marker = "\n[... truncated ...]\n"
+        keep = TURN_MAX_CHARS - len(marker)
+        head = keep // 2
+        turn_text = turn_text[:head] + marker + turn_text[-(keep - head):]
 
     close_on_exit = conn is None
     local_conn = conn or db_module.get_connection()
@@ -373,6 +381,17 @@ def _log_wiki_summary() -> None:
         logger.info("wiki: %d pages, run `hpm wiki lint` for details", page_count)
 
 
+def _prune_stale_failures(failures: dict[str, Failure], now: float) -> None:
+    """Drop records of sessions that stopped failing long ago.
+
+    A parked session refreshes its record on every attempt, so an entry this
+    old belongs to a session that is gone; keeping it would retain its
+    exception text for the life of the daemon.
+    """
+    for sid in [s for s, f in failures.items() if f.retry_at + STALE_FAILURE_SECONDS < now]:
+        del failures[sid]
+
+
 def _poll_once(
     cursor: dict[str, int],
     failures: dict[str, Failure],
@@ -395,6 +414,7 @@ def _poll_once(
 
     if now is None:
         now = time.monotonic()
+    _prune_stale_failures(failures, now)
 
     state_conn = get_state_connection()
     try:
@@ -477,9 +497,4 @@ def _poll_once(
         # (a backoff window) do not touch the file.
         if advanced:
             _save_cursor(cursor)
-
-    # A session that stopped producing turns would otherwise keep its record
-    # (and its exception text) for the life of the daemon.
-    for stale in [s for s, f in failures.items() if f.retry_at + STALE_FAILURE_SECONDS < now]:
-        del failures[stale]
 
