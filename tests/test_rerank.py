@@ -252,7 +252,8 @@ def test_model_load_failure_degrades_and_stops_retrying(monkeypatch, caplog):
     assert attempts == ["cpu"]
     warnings = _warnings(caplog)
     assert len(warnings) == 1
-    assert "could not be used" in warnings[0]
+    assert "could not be loaded" in warnings[0]
+    assert "disabled for this process" in warnings[0]
     assert "huggingface.co" in warnings[0]
 
 
@@ -293,6 +294,11 @@ def test_predict_failure_degrades_frees_the_model_and_retries(monkeypatch, caplo
     warnings = _warnings(caplog)
     assert len(warnings) == 1
     assert "RuntimeError" in warnings[0]
+    # A scoring failure is per-query: the warning must not claim Tier 2 is off
+    # for the process, and must not send the operator to check the download.
+    assert "scoring failed" in warnings[0]
+    assert "disabled for this process" not in warnings[0]
+    assert "cached" not in warnings[0]
 
 
 def test_missing_reranker_warning_fires_once_per_process(monkeypatch, caplog):

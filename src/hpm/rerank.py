@@ -5,8 +5,10 @@ Peak memory: ~200 MB while loaded, freed after each query.
 
 ``sentence-transformers`` is an optional extra. Reranking is a quality
 enhancement, never a prerequisite: if the module is missing or broken, or the
-model cannot be loaded or scored, the recall pipeline falls back to raw Tier 1
-hybrid order for the rest of the process instead of failing.
+model cannot be loaded or scored, the recall pipeline answers from raw Tier 1
+hybrid order instead of failing. Import and model-load failures disable Tier 2
+for the rest of the process; a scoring failure only affects the query that hit
+it.
 """
 
 from __future__ import annotations
@@ -86,11 +88,21 @@ def _warn(exc: BaseException, stage: str) -> None:
             exc,
             sys.executable,
         )
-    else:
+    elif stage == "load":
         logger.warning(
-            "reranker model %s could not be used (%s: %s) — reranking disabled for "
+            "reranker model %s could not be loaded (%s: %s) — reranking disabled for "
             "this process. Check that the model can be downloaded or is cached.",
             RERANKER_MODEL,
+            type(exc).__name__,
+            exc,
+        )
+    else:
+        # A scoring failure is not sticky: the model is unloaded and the next
+        # query retries it. Saying "disabled for this process" here would send
+        # the operator looking for a broken install that works fine.
+        logger.warning(
+            "reranker scoring failed (%s: %s) — this query answered from raw Tier 1 "
+            "order; the model was unloaded and the next query will retry it.",
             type(exc).__name__,
             exc,
         )
