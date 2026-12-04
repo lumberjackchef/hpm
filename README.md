@@ -144,7 +144,7 @@ See [`CLAUDE_CODE_SETUP.md`](CLAUDE_CODE_SETUP.md) for full Claude Code integrat
 | `HPM_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Sentence embedding model |
 | `HPM_EMBEDDING_DIM` | `384` | Embedding dimension (must match model) |
 | `HPM_DB_PATH` | `~/.hpm/memories.db` | Vector database path |
-| `HPM_DAILY_LOG` | `~/.hpm/daily/` | Daily log directory path |
+| `HPM_DAILY_LOG` | `~/.hpm/daily/` | Daily log directory path (read at call time; the test suite points it at a temp dir) |
 
 ## Project Structure
 
@@ -174,7 +174,7 @@ src/hpm/
     git_cli.py    `hpm wiki git <args>` CLI wrapper
     types.py      Frontmatter parsing, slugs, atomic write, index
 hpm_mcp_server.py  MCP server for AI agent integration
-tests/            pytest suite (155 tests)
+tests/            pytest suite (179 tests)
 ```
 
 ## Development
