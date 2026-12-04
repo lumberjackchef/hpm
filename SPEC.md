@@ -171,10 +171,40 @@ before inserting:
 
 ### Write Retry
 
-SQLite `busy_timeout=100ms` (fail fast), Python retry with exponential
-backoff: 100ms → 200ms → 400ms → 800ms → 1600ms (5 attempts). This
-prevents write contention between concurrent agents (Hermes sidecar,
-CLI, future Pi extension) while keeping latency predictable.
+`busy_timeout=1000ms` lets SQLite itself absorb short waits. If a write still
+loses, Python retries the whole transaction with exponential backoff:
+100ms → 200ms → 400ms → 800ms (5 attempts), then raises `SQLITE_BUSY after 5
+retries`. Retries fire on SQLite's error *code* (`SQLITE_BUSY`, `SQLITE_LOCKED`,
+plus extended codes such as `SQLITE_BUSY_SNAPSHOT`); the `database is locked` /
+`database table is locked` wording is only a fallback for hand-built errors.
+
+Each write is one `BEGIN IMMEDIATE` … commit, and the retry wraps that whole
+unit. Taking the write lock up front means a lost race fails before any
+statement runs, so a retry restarts from a clean state; and if a statement
+fails part-way through, the rollback removes whatever it already wrote — a
+`memories` row never survives without its `memories_vec` row. The dedup lookup
+runs inside the same transaction, so two writers cannot both see "no neighbor"
+and insert near-duplicates. The helper refuses a connection that already has a
+transaction open (a SAVEPOINT cannot substitute: a write upgrading a pinned
+read snapshot fails `SQLITE_BUSY_SNAPSHOT` until the outer transaction ends),
+and a spent retry budget is not retried again by an enclosing `with_retry`.
+Python's default isolation opens an implicit transaction on the first DML, so a
+caller that writes and then captures on the same connection must roll back or
+commit first — the helper raises rather than committing work it does not own.
+
+Writes that call an LLM (`conflict`, `decay --spot-check`) judge first and
+write afterwards, so the write lock is never held across a network round-trip;
+their scores are applied with a compare-and-set so a concurrent reinforcement
+wins. Search results reinforce all hits in one transaction rather than one
+commit per hit, and a merge refreshes `last_accessed` alongside `decay_score` —
+otherwise the next decay pass would immediately evict the row as stale.
+Connections run WAL with `synchronous=NORMAL`, only when WAL was actually
+reached (NORMAL in rollback-journal mode opens a power-loss corruption window);
+a connection that cannot enter WAL logs a warning and keeps SQLite's FULL
+default. The durability trade is bounded and explicit: an OS crash or power
+loss can lose commits since the last WAL checkpoint (up to the OS writeback
+window), never the database. The daily log is a best-effort backup and is not
+fsynced, so it is not a crash-recovery substitute.
 
 ---
 
@@ -416,11 +446,15 @@ calling `memory-find` — future: automatic pre-injection from the wiki index.
 - **Date:** Phase 1
 - **Context:** Multiple agents (Hermes sidecar, CLI, future Pi) may write
   concurrently. SQLite default journal mode blocks readers during writes.
-- **Decision:** WAL journal mode for concurrent reads/writes. Python-level
-  retry with exponential backoff (5 attempts, 100ms base) for SQLITE_BUSY.
+- **Decision:** WAL journal mode with `synchronous=NORMAL` for concurrent
+  reads/writes. Retry keyed on the SQLite error code (`SQLITE_BUSY`/`SQLITE_LOCKED`)
+  with exponential backoff (5 attempts, 100ms base), wrapping one
+  `BEGIN IMMEDIATE` … commit per write so multi-statement writes are atomic.
 - **Consequences:** +Near-zero write contention. +Readers never block on
-  writers. —Slightly larger journal file (WAL). Retry adds latency during
-  contention spikes.
+  writers. +A failed write leaves no half-applied row. —An OS crash or power
+  loss can lose commits since the last WAL checkpoint (up to the OS writeback
+  window); the daily log is a best-effort backup, not fsynced. Retry adds
+  latency during contention spikes (one budget ≈ 6.5 s worst case).
 
 ### ADR-011: Wiki as Tier 0 Above the Vector Pipeline
 

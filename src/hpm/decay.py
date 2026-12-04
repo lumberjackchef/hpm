@@ -12,6 +12,7 @@ import sqlite3
 from typing import Any
 
 from . import llm
+from .db import run_in_write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +102,31 @@ def run_spot_check(
         else:
             continue
 
-    # Apply adjustments
+    # Apply adjustments in one transaction — every LLM rating is already in, so
+    # the write lock is held for the UPDATEs only.
+    updates: list[tuple[float, str, int, float]] = []
     for i, e in enumerate(entries, 1):
         adj = adjustments.get(i, 0)
         if adj != 0:
-            new_score = max(0.0, min(1.0, e["decay_score"] + adj))
-            conn.execute(
-                "UPDATE memories SET decay_score = ? WHERE id = ?",
-                (new_score, e["id"]),
+            updates.append(
+                (max(0.0, min(1.0, e["decay_score"] + adj)), e["id"], i, e["decay_score"])
             )
-            entries[i - 1]["decay_score"] = new_score
-            entries[i - 1]["_rating_adjustment"] = adj
 
-    conn.commit()
+    if updates:
+        def apply_adjustments() -> None:
+            for new_score, entry_id, _, previous in updates:
+                # Compare-and-set: the LLM window is seconds long, so a capture
+                # or query that reinforced this row in the meantime must win.
+                conn.execute(
+                    "UPDATE memories SET decay_score = ? "
+                    "WHERE id = ? AND decay_score = ?",
+                    (new_score, entry_id, previous),
+                )
+
+        run_in_write_transaction(conn, apply_adjustments)
+
+    for new_score, _, i, _ in updates:
+        entries[i - 1]["decay_score"] = new_score
+        entries[i - 1]["_rating_adjustment"] = adjustments[i]
+
     return entries
