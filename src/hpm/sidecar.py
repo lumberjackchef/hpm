@@ -164,6 +164,8 @@ def capture_turn_to_memory(
             tags=tags or None,
         )
 
+        # Best-effort trail: returns None when the line could not be written and
+        # must not be read as the capture result — `mem_id` above already is.
         daily.append_to_daily_log(
             content=summary,
             source=config.SOURCE,

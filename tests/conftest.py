@@ -31,7 +31,10 @@ import pytest
 def isolated_hpm_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point every HPM data path at a throwaway directory for this test."""
     daily_dir = tmp_path / "daily"
-    daily_dir.mkdir()
+    # 0700 like production's trail (daily._append_entry creates it that way), so
+    # the suite's steady state matches rather than a default-umask directory.
+    daily_dir.mkdir(mode=0o700)
+    daily_dir.chmod(0o700)
     wiki_dir = tmp_path / "wiki"
     wiki_dir.mkdir()
 
