@@ -49,7 +49,7 @@ entirely on-device with sqlite-vec.
 6. **Local embeddings** — BGE-small-en-v1.5 (384d) via fastembed (ONNX). On-device CPU, zero API cost, ~3ms per embedding.
 7. **Cross-encoder reranker** — `cross-encoder/ms-marco-MiniLM-L-6-v2` for Tier 2. Loaded transiently on query (~200 MB spike, unloads after). Requires `sentence-transformers` (optional extra: `pip install -e '.[reranker]'` — this project is installed from a checkout; the PyPI name `hpm` is an unrelated package, so never document `pip install hpm[...]`). Reranking is never a prerequisite: if the module is missing or broken, or the model cannot be loaded or scored, Tier 2 returns the raw Tier 1 hybrid order (`keep` still honoured, no `rerank_score` added) and logs one warning per reason — recall must never fail on a reranker problem. A missing or broken module disables Tier 2 for the rest of the process (an install needs a restart). Load and scoring failures pause it for `RERANK_RETRY_SECONDS` (60s) and are retried after that, unload the model first, and never retry per request — a doomed download would stall the single-threaded MCP dispatcher. Warning text goes through `_describe()`, which redacts `user:pass@` and query strings out of third-party exception text.
 8. **Summarization via configured LLM provider** — Set by `HPM_LLM_PROVIDER` env var. Supports Z.AI/GLM, OpenCode Go, Anthropic, OpenAI, and OpenRouter. No hardcoded endpoints.
-9. **Daily log as audit trail** — Captures also append to `~/.hpm/daily/YYYY-MM-DD.md` as a plain-text backup, but the vector store is the primary recall source. `HPM_DAILY_LOG` is read at call time (`daily._resolve_log_dir`), so a caller can redirect the trail for the life of the process. `tests/conftest.py` points `HPM_DAILY_LOG` and `HPM_DB_PATH` at the test's `tmp_path`: the suite must never append to the live trail, because a test line in it is indistinguishable from a real capture.
+9. **Daily log as audit trail** — Captures also append to `~/.hpm/daily/YYYY-MM-DD.md` as a plain-text backup, but the vector store is the primary recall source. `HPM_DAILY_LOG` is read at call time (`daily._resolve_log_dir`); when it is unset the canonical `config.DAILY_LOG_DIR` applies.
 10. **Structured answer with citations** — Recall returns a written answer citing specific source files and timestamps. If nothing relevant is found, says so explicitly (GBrain pattern).
 
 ### Data model
@@ -142,6 +142,11 @@ Phase 6 is proposed — see `planned/DEFERRED_OPTIMIZATIONS.md#phase-6-proposed-
 - One logical change per git commit
 - Each commit validated (type-check / build / test) before the next starts
 - Destructive operations (rm, delete) reviewed before execution
+
+### Testing
+
+- The suite must never write into the live store. `tests/conftest.py` points `HPM_DAILY_LOG`, `HPM_DB_PATH`, `config.WIKI_DIR` and the sidecar's cursor/state paths at each test's `tmp_path`; `tests/test_isolation.py` pins that for every writer (MCP handlers, CLI, sidecar). A test line in the daily trail is indistinguishable from a real capture (contract #9), so a writer that resolves its own data path is a test bug, not a fixture inconvenience.
+- `HPM_DAILY_LOG` and `HPM_DB_PATH` are honoured at call time, so the fixtures work by environment, not by patching module constants. Constants bound at import (`sidecar.CURSOR_FILE`, `sidecar.STATE_DB`, `config.WIKI_DIR`) are patched explicitly.
 
 ### Verification
 

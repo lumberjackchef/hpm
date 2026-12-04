@@ -174,7 +174,7 @@ src/hpm/
     git_cli.py    `hpm wiki git <args>` CLI wrapper
     types.py      Frontmatter parsing, slugs, atomic write, index
 hpm_mcp_server.py  MCP server for AI agent integration
-tests/            pytest suite (179 tests)
+tests/            pytest suite (182 tests)
 ```
 
 ## Development
