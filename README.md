@@ -21,7 +21,7 @@ hpm capture "User: what's the capital of France? Assistant: Paris" --tags topic:
 hpm query "weather fact"
 hpm query "capital city" --mode vector
 
-# Full recall pipeline: hybrid search → reranker → cited answer
+# Full recall pipeline: hybrid search → reranker (optional) → cited answer
 hpm answer "weather fact"
 
 # Run auto-capture daemon
@@ -54,9 +54,16 @@ Conversation turn
 ```
 User query
   → Tier 1: Hybrid search (vector cosine + BM25 keyword)
-  → Tier 2: Cross-encoder reranker (transient load, ~200MB)
+  → Tier 2: Cross-encoder reranker (transient load, ~200MB) — optional
   → Tier 3: Cited-answer synthesis via configured LLM provider
 ```
+
+Tier 2 needs the `sentence-transformers` extra (`pip install -e '.[reranker]'`,
+or `hpm answer --no-rerank` to skip it deliberately). On a stock install it is
+off: recall answers from the Tier 1 hybrid order, and the first query logs one
+warning naming the install command for the running interpreter. It never fails
+the query — a missing extra, an unreachable model and a failed scoring pass all
+fall back to Tier 1.
 
 ### Auto-Capture (Sidecar)
 
