@@ -95,6 +95,13 @@ Every capture and save also appends to today's log. This is an **audit trail
 and text backup** only — never the recall source. The primary recall source
 is the vector store.
 
+The append is best-effort: if the trail cannot be written (unwritable
+directory, full disk, unencodable path) the memory is still stored and the
+capture still reports success, with one warning per distinct failure cause.
+New trail directories are created `0700` and new day files `0600`; existing
+files keep their mode. The sidecar advances its cursor on a trail-only
+failure rather than re-summarizing the turn.
+
 ---
 
 ## Architecture

@@ -174,7 +174,7 @@ src/hpm/
     git_cli.py    `hpm wiki git <args>` CLI wrapper
     types.py      Frontmatter parsing, slugs, atomic write, index
 hpm_mcp_server.py  MCP server for AI agent integration
-tests/            pytest suite (188 tests)
+tests/            pytest suite (195 tests)
 ```
 
 ## Development
@@ -193,7 +193,7 @@ make test      # pytest
 3. **Shared CLI bridge** — Any AI agent communicates with the vector store through the `hpm` CLI.
 4. **sqlite-vec with WAL** — WAL + `synchronous=NORMAL` (only when WAL was reached), busy_timeout=1000, exponential-backoff retry (5 attempts), one atomic transaction per write (capture, conflict, decay, query reinforcement).
 5. **Local embeddings** — Zero API cost, on-device CPU.
-6. **Daily log as backup** — Not the recall source. Best-effort: an unwritable trail warns once and never fails a capture that reached the vector store.
+6. **Daily log as backup** — Not the recall source. Best-effort: an unwritable trail warns once per distinct cause and never fails a capture that reached the vector store. New day files are `0600` in a `0700` trail directory; existing files keep their mode (`chmod 600 ~/.hpm/daily/*.md` applies it to history).
 
 ## Phase Plan
 
