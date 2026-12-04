@@ -1,5 +1,7 @@
 """Tests for the cross-encoder reranker."""
 
+import logging
+import sys
 from unittest.mock import patch
 
 import numpy as np
@@ -65,3 +67,39 @@ def test_rerank_singleton(mock_get):
 def test_unload_no_error():
     """unload can be called even if model wasn't loaded."""
     rerank.unload()  # should not raise
+
+
+def test_rerank_degrades_when_sentence_transformers_missing(monkeypatch, caplog):
+    """Tier 2 degrades to raw hybrid order when the reranker extra is absent.
+
+    ``sentence-transformers`` is an optional dependency (``hpm[reranker]``), so a
+    default ``pip install hpm`` must not raise out of ``rerank()``. The absent
+    module is simulated by poisoning ``sys.modules`` — ``None`` there makes the
+    ``from sentence_transformers import CrossEncoder`` inside ``_get_reranker``
+    raise ``ImportError`` regardless of whether the extra is installed locally.
+    """
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    candidates = [
+        {"id": "1", "content": "short"},
+        {"id": "2", "content": "a considerably longer piece of content"},
+        {"id": "3", "content": "medium text"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="hpm.rerank"):
+        results = rerank.rerank("query", candidates, keep=2)
+
+    # No exception, ``keep`` honoured, and the original hybrid order preserved.
+    assert [r["id"] for r in results] == ["1", "2"]
+    # Nothing was scored — the fallback is a plain slice, not a ranking.
+    assert all("rerank_score" not in r for r in results)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("sentence-transformers not installed" in m for m in warnings)
+    assert any("hpm[reranker]" in m for m in warnings)
+
+
+def test_get_reranker_returns_none_when_sentence_transformers_missing(monkeypatch):
+    """The loader signals absence with ``None`` instead of raising."""
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    monkeypatch.setattr(rerank, "_reranker", FakeCrossEncoder())
+    assert rerank._get_reranker() is None
+

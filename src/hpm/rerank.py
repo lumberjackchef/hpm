@@ -24,9 +24,21 @@ RERANK_KEEP = 5
 _reranker: Any | None = None
 
 
-def _get_reranker() -> Any:
-    """Load the cross-encoder model (lazy, transient)."""
-    from sentence_transformers import CrossEncoder
+def _get_reranker() -> Any | None:
+    """Load the cross-encoder model (lazy, transient).
+
+    Returns ``None`` if ``sentence-transformers`` is not installed (the
+    ``reranker`` optional dependency), in which case the caller skips
+    reranking and returns raw hybrid-search results.
+    """
+    try:
+        from sentence_transformers import CrossEncoder
+    except ImportError:
+        logger.warning(
+            "sentence-transformers not installed — reranking disabled. "
+            "Install with: pip install 'hpm[reranker]'"
+        )
+        return None
 
     global _reranker
     if _reranker is None:
@@ -63,6 +75,10 @@ def rerank(
         return []
 
     model = _get_reranker()
+    if model is None:
+        logger.debug("reranker unavailable — returning raw candidates")
+        return candidates[:keep]
+
     pairs: list[tuple[str, str]] = [(query, str(c["content"])) for c in candidates]
     scores = model.predict(pairs, show_progress_bar=False)
 
