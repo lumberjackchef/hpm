@@ -188,13 +188,23 @@ and insert near-duplicates. The helper refuses a connection that already has a
 transaction open (a SAVEPOINT cannot substitute: a write upgrading a pinned
 read snapshot fails `SQLITE_BUSY_SNAPSHOT` until the outer transaction ends),
 and a spent retry budget is not retried again by an enclosing `with_retry`.
+Python's default isolation opens an implicit transaction on the first DML, so a
+caller that writes and then captures on the same connection must roll back or
+commit first — the helper raises rather than committing work it does not own.
 
 Writes that call an LLM (`conflict`, `decay --spot-check`) judge first and
-write afterwards, so the write lock is never held across a network round-trip.
-Connections run WAL with `synchronous=NORMAL` — only when WAL was actually
-reached, since NORMAL in rollback-journal mode opens a power-loss corruption
-window. With FULL, commits fsync the WAL and hold the write lock for tens of
-milliseconds, which outlasts the retry budget once several writers compete.
+write afterwards, so the write lock is never held across a network round-trip;
+their scores are applied with a compare-and-set so a concurrent reinforcement
+wins. Search results reinforce all hits in one transaction rather than one
+commit per hit, and a merge refreshes `last_accessed` alongside `decay_score` —
+otherwise the next decay pass would immediately evict the row as stale.
+Connections run WAL with `synchronous=NORMAL`, only when WAL was actually
+reached (NORMAL in rollback-journal mode opens a power-loss corruption window);
+a connection that cannot enter WAL logs a warning and keeps SQLite's FULL
+default. The durability trade is bounded and explicit: an OS crash or power
+loss can lose commits since the last WAL checkpoint (up to the OS writeback
+window), never the database. The daily log is a best-effort backup and is not
+fsynced, so it is not a crash-recovery substitute.
 
 ---
 
@@ -441,9 +451,10 @@ calling `memory-find` — future: automatic pre-injection from the wiki index.
   with exponential backoff (5 attempts, 100ms base), wrapping one
   `BEGIN IMMEDIATE` … commit per write so multi-statement writes are atomic.
 - **Consequences:** +Near-zero write contention. +Readers never block on
-  writers. +A failed write leaves no half-applied row. —The last committed
-  turns can be lost on an OS crash (WAL + NORMAL does not fsync each commit);
-  the daily log is the audit trail. Retry adds latency during contention spikes.
+  writers. +A failed write leaves no half-applied row. —An OS crash or power
+  loss can lose commits since the last WAL checkpoint (up to the OS writeback
+  window); the daily log is a best-effort backup, not fsynced. Retry adds
+  latency during contention spikes (one budget ≈ 6.5 s worst case).
 
 ### ADR-011: Wiki as Tier 0 Above the Vector Pipeline
 
