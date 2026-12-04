@@ -23,17 +23,12 @@ from . import config
 T = TypeVar("T")
 
 
-# WAL + busy timeout from the immutable architecture (req #5).
-# synchronous=NORMAL is SQLite's documented companion to WAL: commits stop
-# fsyncing the WAL on every write, so a write lock is held for microseconds
-# instead of tens of milliseconds. With FULL, eight concurrent writers spend
-# longer than the whole retry budget waiting on each other's fsyncs — the
-# contention the retry loop exists to absorb. The trade-off is bounded: an OS
-# crash can lose the last few committed turns, never the database (the daily
-# log is the audit trail).
+# WAL + busy timeout from the immutable architecture (req #5). WAL is what
+# lets concurrent readers and a writer coexist; synchronous=NORMAL is its
+# documented companion and is applied only once WAL is confirmed (see
+# _apply_pragmas) — in rollback-journal mode NORMAL opens a power-loss
+# corruption window, so those connections keep SQLite's FULL default.
 _PRAGMAS = """
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=1000;
 PRAGMA foreign_keys=ON;
 """
@@ -126,10 +121,26 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def _apply_pragmas(conn: "sqlite3.Connection") -> None:
+    """Set WAL, busy timeout and FK enforcement on a fresh connection.
+
+    ``PRAGMA journal_mode`` returns the mode SQLite actually ended up in, so
+    the result is read rather than assumed: a database that cannot reach WAL
+    (``:memory:``, a read-only directory, a filesystem without shared memory)
+    stays in rollback-journal mode, where ``synchronous=NORMAL`` would open a
+    power-loss corruption window. Those connections keep SQLite's FULL default.
+    """
+    mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
     for stmt in _PRAGMAS.strip().split(";"):
         s = stmt.strip()
         if s:
             conn.execute(s)
+    if str(mode).lower() == "wal":
+        # Companion to WAL: commits stop fsyncing every write, so a write lock
+        # is held for microseconds. With FULL, concurrent writers spend longer
+        # than the whole retry budget waiting on each other's fsyncs. The
+        # trade-off: an OS crash can lose the last committed turns, never the
+        # database (the daily log is the audit trail).
+        conn.execute("PRAGMA synchronous=NORMAL")
 
 
 def init_db(conn: "sqlite3.Connection") -> None:
@@ -155,6 +166,15 @@ _MAX_RETRIES = 5
 _BASE_DELAY_MS = 100
 
 
+class RetryExhausted(sqlite3.OperationalError):
+    """Raised when write contention outlived the retry budget.
+
+    A distinct type so a *nested* ``with_retry`` does not retry an already
+    exhausted unit: five attempts are the budget, and a caller wrapping this
+    call would otherwise multiply it (5 × 5 attempts, ~9s of backoff).
+    """
+
+
 def _is_contention(exc: sqlite3.OperationalError) -> bool:
     """Return True if *exc* is SQLite write contention (SQLITE_BUSY/LOCKED).
 
@@ -169,6 +189,8 @@ def _is_contention(exc: sqlite3.OperationalError) -> bool:
     code = getattr(exc, "sqlite_errorcode", None)
     if code is not None:
         return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    if isinstance(exc, RetryExhausted):
+        return False
     msg = str(exc).lower()
     return "busy" in msg or "locked" in msg
 
@@ -191,7 +213,7 @@ def with_retry(fn: Callable[[], T]) -> T:
             if attempt < _MAX_RETRIES - 1:
                 delay = _BASE_DELAY_MS * (2**attempt) / 1000.0
                 time.sleep(delay)
-    raise sqlite3.OperationalError(
+    raise RetryExhausted(
         f"SQLITE_BUSY after {_MAX_RETRIES} retries"
     ) from last_exc
 
@@ -205,16 +227,26 @@ def run_in_write_transaction(conn: "sqlite3.Connection", work: Callable[[], T]) 
     raises part-way through, everything it wrote is rolled back rather than
     leaving a memory row without its vector row (or vice versa).
 
-    ``conn`` may carry an implicit transaction from an earlier statement; the
-    write helpers own their transaction boundary, so any such transaction is
-    committed first.
+    *work* may run up to ``_MAX_RETRIES`` times, so it must be idempotent and
+    database-only (no network, no clock-sensitive branching), and it must not
+    call ``conn.commit()`` itself — that would end the transaction early and
+    defeat the atomicity this function exists to provide.
+
+    The connection must arrive with no open transaction: committing one here
+    would take ownership of a caller's unit of work and break their rollback.
+    A SAVEPOINT is not an alternative — a write that upgrades a pinned read
+    snapshot fails with ``SQLITE_BUSY_SNAPSHOT`` until the outer transaction
+    is rolled back, so the retry could never succeed.
     """
     return with_retry(lambda: _attempt_write(conn, work))
 
 
 def _attempt_write(conn: "sqlite3.Connection", work: Callable[[], T]) -> T:
     if conn.in_transaction:
-        conn.commit()
+        raise RuntimeError(
+            "run_in_write_transaction() needs a connection with no open "
+            "transaction; rolling back before calling it is the caller's job"
+        )
     conn.execute("BEGIN IMMEDIATE")
     try:
         result = work()
@@ -251,77 +283,95 @@ def merge_or_insert(
       append source to source array, update tags).
     - Match found, content differs significantly → insert as new entry fresh.
 
+    The lookup and the write share one ``BEGIN IMMEDIATE`` transaction, so two
+    writers cannot both see "no neighbor" and insert near-duplicates, and a
+    merge unions against the row as it is at write time rather than against a
+    snapshot taken before the lock.
+
     Returns the UUID ``id`` of the active entry.
     """
-    # Search for near neighbor
-    near = query_vector(conn, embedding, limit=1)
-    if near and near[0].get("distance", 1.0) < (1.0 - DEDUP_THRESHOLD):
-        return _merge_existing(
-            conn, near[0], content, embedding, source, tags,
-            session_id=session_id, access_scope=access_scope,
+
+    def write() -> str:
+        near = _nearest(conn, embedding, limit=1)
+        if near and near[0].get("distance", 1.0) < (1.0 - DEDUP_THRESHOLD):
+            return _merge_existing(
+                conn, near[0]["id"], content, embedding, source, tags,
+                session_id=session_id,
+            )
+        return _insert_new(
+            conn, content, embedding, source, session_id, tags, access_scope,
         )
 
-    # No match — normal insert
-    return _insert_new(
-        conn, content, embedding, source, session_id, tags, access_scope,
-    )
+    return run_in_write_transaction(conn, write)
+
+
+def _nearest(
+    conn: "sqlite3.Connection",
+    embedding: npt.NDArray[np.float32],
+    limit: int = 1,
+) -> list[dict[str, Any]]:
+    """Read the nearest neighbours for dedup, without reinforcing or committing.
+
+    ``query_vector`` cannot be used inside a write transaction: it reinforces
+    every hit (an UPDATE) and commits, which would end the transaction that
+    the insert/merge is about to use.
+    """
+    vec_bytes = serialize_vector(embedding)
+    rows = conn.execute(
+        "SELECT m.rowid, m.*, v.distance FROM memories_vec v "
+        "JOIN memories m ON m.rowid = v.rowid "
+        "WHERE v.embedding MATCH ? AND v.k = ? "
+        "ORDER BY v.distance",
+        (vec_bytes, limit),
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
 
 
 def _merge_existing(
     conn: "sqlite3.Connection",
-    existing: dict[str, Any],
+    existing_id: str,
     content: str,
     embedding: npt.NDArray[np.float32],
     source: str,
     tags: list[str] | None,
     session_id: str | None = None,
-    access_scope: str | None = None,
 ) -> str:
-    """Merge new content into an existing near-duplicate entry."""
-    existing_id = existing["id"]
-    existing_sources = _parse_source_array(existing.get("source", "[]"))
-    existing_tags = existing.get("tags", []) or []
+    """Merge new content into a near-duplicate entry.
+
+    Must be called inside :func:`run_in_write_transaction`: the row is re-read
+    under the write lock so that sources and tags union against what is
+    actually stored, not against a snapshot taken before the lock.
+    """
+    row = conn.execute(
+        "SELECT rowid, source, tags FROM memories WHERE id = ?", (existing_id,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"merge target {existing_id} disappeared")
 
     # Combine sources (avoid dupes)
+    existing_sources = _parse_source_array(row["source"])
     if source not in existing_sources:
         existing_sources.append(source)
-    sources_json = json.dumps(existing_sources)
 
     # Combine tags
+    existing_tags = json.loads(row["tags"] or "[]")
     combined_tags = list(dict.fromkeys(existing_tags + (tags or [])))
-    tags_json = json.dumps(combined_tags)
 
-    now = _now()
-    vec_bytes = serialize_vector(embedding)
-
-    def write() -> None:
-        conn.execute(
-            "UPDATE memories SET source = ?, timestamp = ?, tags = ?, "
-            "content = ?, decay_score = 1.0, session_id = COALESCE(?, session_id) "
-            "WHERE id = ?",
-            (sources_json, now, tags_json, content, session_id, existing_id),
-        )
-        row = conn.execute(
-            "SELECT rowid FROM memories WHERE id = ?", (existing_id,)
-        ).fetchone()
-        if row is None:
-            raise RuntimeError(
-                f"memory {existing_id} disappeared before its vector was updated"
-            )
-        # Update vector and FTS5 (triggers handle FTS). A memory stored without
-        # a vector row is repaired here rather than left orphaned.
-        cur = conn.execute(
-            "UPDATE memories_vec SET embedding = ? WHERE rowid = ?",
-            (vec_bytes, row["rowid"]),
-        )
-        if cur.rowcount == 0:
-            conn.execute(
-                "INSERT INTO memories_vec (rowid, embedding) VALUES (?, ?)",
-                (row["rowid"], vec_bytes),
-            )
-
-    run_in_write_transaction(conn, write)
-    return existing_id  # type: ignore[no-any-return]
+    conn.execute(
+        "UPDATE memories SET source = ?, timestamp = ?, tags = ?, "
+        "content = ?, decay_score = 1.0, session_id = COALESCE(?, session_id) "
+        "WHERE id = ?",
+        (
+            json.dumps(existing_sources), _now(), json.dumps(combined_tags),
+            content, session_id, existing_id,
+        ),
+    )
+    # FTS is kept in sync by the UPDATE trigger; the vector is written here.
+    conn.execute(
+        "UPDATE memories_vec SET embedding = ? WHERE rowid = ?",
+        (serialize_vector(embedding), row["rowid"]),
+    )
+    return existing_id
 
 
 def _insert_new(
@@ -333,33 +383,29 @@ def _insert_new(
     tags: list[str] | None,
     access_scope: str,
 ) -> str:
-    """Insert a brand-new memory entry."""
+    """Insert a brand-new memory entry.
+
+    Must be called inside :func:`run_in_write_transaction`; the id and
+    timestamp are generated before the write so a retried attempt is identical.
+    """
     mem_id = str(uuid.uuid4())
     ts = _now()
-    sources_json = json.dumps([source])
-    tags_json = json.dumps(tags or [])
-    vec_bytes = serialize_vector(embedding)
-
-    def write() -> None:
-        conn.execute(
-            "INSERT INTO memories (id, content, source, session_id, timestamp, tags, "
-            "access_scope, last_accessed) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (mem_id, content, sources_json, session_id, ts, tags_json, access_scope, ts),
-        )
-        row = conn.execute(
-            "SELECT rowid FROM memories WHERE id = ?", (mem_id,)
-        ).fetchone()
-        if row is None:
-            raise RuntimeError(
-                f"memory {mem_id} vanished before its vector was written"
-            )
-        conn.execute(
-            "INSERT INTO memories_vec (rowid, embedding) VALUES (?, ?)",
-            (row["rowid"], vec_bytes),
-        )
-
-    run_in_write_transaction(conn, write)
+    conn.execute(
+        "INSERT INTO memories (id, content, source, session_id, timestamp, tags, "
+        "access_scope, last_accessed) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (mem_id, content, json.dumps([source]), session_id, ts,
+         json.dumps(tags or []), access_scope, ts),
+    )
+    row = conn.execute(
+        "SELECT rowid FROM memories WHERE id = ?", (mem_id,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"memory {mem_id} vanished before its vector was written")
+    conn.execute(
+        "INSERT INTO memories_vec (rowid, embedding) VALUES (?, ?)",
+        (row["rowid"], serialize_vector(embedding)),
+    )
     return mem_id
 
 
@@ -677,20 +723,25 @@ def run_decay(
         "SELECT id, decay_score, last_accessed FROM memories "
         ""
     ).fetchall()
-    updated = 0
+
+    updates: list[tuple[float, str]] = []
     for row in rows:
         new_score = compute_decay_score(
             row["decay_score"], row["last_accessed"], half_life,
         )
         if new_score != row["decay_score"]:
-            conn.execute(
-                "UPDATE memories SET decay_score = ? WHERE id = ?",
-                (new_score, row["id"]),
-            )
-            updated += 1
-    if updated:
-        with_retry(lambda: conn.commit())
-    return updated
+            updates.append((new_score, row["id"]))
+
+    if updates:
+        def apply_decay() -> None:
+            for new_score, mem_id in updates:
+                conn.execute(
+                    "UPDATE memories SET decay_score = ? WHERE id = ?",
+                    (new_score, mem_id),
+                )
+
+        run_in_write_transaction(conn, apply_decay)
+    return len(updates)
 
 
 def store_stats(conn: "sqlite3.Connection") -> dict[str, Any]:

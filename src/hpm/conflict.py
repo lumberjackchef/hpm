@@ -14,7 +14,7 @@ from collections import defaultdict
 from typing import Any
 
 from . import llm
-from .db import with_retry
+from .db import run_in_write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -175,23 +175,34 @@ def run_conflict_detection(
 
     contradictions = 0
     checked = 0
+    supersedes: list[tuple[str, str]] = []
 
+    # Judge every pair with no transaction open: judge_pair calls the LLM, and
+    # holding the write lock across network round-trips stalls every concurrent
+    # capture for seconds (it then exhausts its retry budget).
     for newer, older in candidates:
         verdict = judge_pair(newer, older, model=model)
         checked += 1
         if verdict == "CONTRADICTION":
-            with_retry(lambda: conn.execute(
-                "UPDATE memories SET superseded_by = ? WHERE id = ? "
-                "AND superseded_by IS NULL",
-                (newer["id"], older["id"]),
-            ))
-            contradictions += 1
+            supersedes.append((newer["id"], older["id"]))
             logger.info(
                 "contradiction: %s -> superseded_by %s",
                 older["id"][:8], newer["id"][:8],
             )
 
-    with_retry(lambda: conn.commit())
+    if supersedes:
+        def apply_supersedes() -> None:
+            for newer_id, older_id in supersedes:
+                conn.execute(
+                    "UPDATE memories SET superseded_by = ? WHERE id = ? "
+                    "AND superseded_by IS NULL",
+                    (newer_id, older_id),
+                )
+
+        run_in_write_transaction(conn, apply_supersedes)
+        # Counted per verdict, as before: two pairs can supersede the same row,
+        # and the second UPDATE then matches nothing.
+        contradictions = len(supersedes)
 
     logger.info(
         "conflict detection: %d checked, %d contradictions",

@@ -145,6 +145,29 @@ class TestRunConflictDetection:
         row = conn.execute("SELECT * FROM memories WHERE id = ?", (old,)).fetchone()
         assert row["superseded_by"] is None
 
+    def test_llm_calls_run_without_the_write_lock(self, conn):
+        """Judging is network I/O; it must not happen while the write lock is held."""
+        _insert(conn, "fact v1", tags=["topic:x"], timestamp="2026-01-01T00:00:00Z")
+        _insert(conn, "fact v2", tags=["topic:x"], timestamp="2026-03-01T00:00:00Z")
+        _insert(conn, "fact v3", tags=["topic:x"], timestamp="2026-06-01T00:00:00Z")
+
+        lock_states: list[bool] = []
+
+        def judge(*args, **kwargs):
+            lock_states.append(conn.in_transaction)
+            return "CONTRADICTION"
+
+        with patch("hpm.conflict.llm.complete", side_effect=judge):
+            summary = conflict.run_conflict_detection(conn, max_pairs=5)
+
+        assert summary["checked"] > 1, "one judged pair would not pin the lock"
+        assert lock_states == [False] * summary["checked"], "LLM call under the write lock"
+        assert summary["contradictions"] == len(lock_states)
+        marked = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE superseded_by IS NOT NULL"
+        ).fetchone()[0]
+        assert marked == 2, "three pairs, two distinct older rows"
+
     def test_skip_when_llm_not_configured(self, conn):
         _insert(conn, "old", tags=["topic:x"], timestamp="2026-01-01T00:00:00Z")
         _insert(conn, "new", tags=["topic:x"], timestamp="2026-06-01T00:00:00Z")

@@ -3,6 +3,8 @@
 import json
 import sqlite3
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -57,13 +59,32 @@ def test_busy_timeout(conn):
     assert timeout == 1000
 
 
-def test_synchronous_normal(conn):
+def test_synchronous_normal_only_when_wal(tmp_path):
     """WAL pairs with synchronous=NORMAL so commits don't fsync per write.
 
     1 == NORMAL. With FULL (2) a write lock is held for tens of milliseconds,
     which outlasts the retry budget under concurrent writers.
     """
-    assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+    c = db.get_connection(str(tmp_path / "wal.db"))
+    try:
+        assert c.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert c.execute("PRAGMA synchronous").fetchone()[0] == 1
+    finally:
+        c.close()
+
+
+def test_non_wal_connection_keeps_synchronous_full():
+    """:memory: never reaches WAL, so it keeps SQLite's FULL default.
+
+    NORMAL outside WAL opens a power-loss corruption window; the pragma must
+    follow the mode SQLite actually reached, not the mode we asked for.
+    """
+    c = db.get_connection(":memory:")
+    try:
+        assert c.execute("PRAGMA journal_mode").fetchone()[0] == "memory"
+        assert c.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        c.close()
 
 
 def test_insert_and_vector_query(conn):
@@ -227,6 +248,18 @@ def test_with_retry_exhausts_after_five_attempts(monkeypatch):
     assert sleeps == [0.1, 0.2, 0.4, 0.8]
 
 
+def test_exhaustion_is_not_retried_by_an_enclosing_with_retry(monkeypatch):
+    """A spent budget stays spent: nesting must not become 5x5 attempts."""
+    sleeps = _sleeps(monkeypatch)
+
+    def always_locked():
+        _raise_locked()
+
+    with pytest.raises(sqlite3.OperationalError, match="SQLITE_BUSY after 5 retries"):
+        db.with_retry(lambda: db.with_retry(always_locked))
+    assert sleeps == [0.1, 0.2, 0.4, 0.8]
+
+
 class _FailingConn:
     """Connection proxy that raises when SQL containing *marker* is executed."""
 
@@ -299,6 +332,88 @@ def test_contended_commit_retries_without_duplicating_the_row(conn, monkeypatch)
     assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
     assert db.get_memory_by_id(conn, mem_id)["content"] == "commit was contended"
     assert _orphan_memory_count(conn) == 0
+
+
+def test_write_takes_the_lock_before_reading(conn):
+    """BEGIN IMMEDIATE precedes the dedup read, so check and write share a lock."""
+    seen: list[tuple[str, bool]] = []
+
+    class Recorder:
+        def __init__(self, inner):
+            self._conn = inner
+
+        def execute(self, sql, params=()):
+            seen.append((sql.strip().split()[0].upper(), self._conn.in_transaction))
+            return self._conn.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    db.insert_memory(
+        Recorder(conn), content="recorded order", embedding=np.zeros(384, dtype=np.float32)
+    )
+    order = [stmt for stmt, _ in seen]
+    assert order[0] == "BEGIN"
+    assert order[1] == "SELECT", order
+    assert seen[1][1] is True, "dedup read ran outside the write transaction"
+
+
+def test_capture_refuses_a_connection_with_an_open_transaction(conn):
+    """A caller's unit of work is never silently committed on its behalf."""
+    conn.execute(
+        "INSERT INTO memories (id, content, timestamp) "
+        "VALUES ('pending', 'x', '2026-01-01T00:00:00Z')"
+    )
+    assert conn.in_transaction
+    with pytest.raises(RuntimeError, match="no open transaction"):
+        db.insert_memory(
+            conn, content="blocked", embedding=np.zeros(384, dtype=np.float32)
+        )
+    assert conn.in_transaction, "caller's transaction was ended by the helper"
+    conn.rollback()
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+
+
+def test_identical_capture_across_a_held_lock_merges_instead_of_duplicating(tmp_path):
+    """A lane that waits on the lock must see the winner and merge into it."""
+    path = str(tmp_path / "dedup.db")
+    setup = db.get_connection(path)
+    db.init_db(setup)
+    setup.close()
+    lane_b = db.get_connection(path)
+    vec = np.zeros(384, dtype=np.float32)
+    held = threading.Event()
+    errors: list[BaseException] = []
+
+    def lane_a() -> None:
+        conn = db.get_connection(path)
+        try:
+            def work() -> None:
+                db._insert_new(conn, "lane-a", vec, "hermes", None, ["a"], "all")
+                held.set()
+                time.sleep(0.3)  # lane B waits here, then must still see this row
+
+            db.run_in_write_transaction(conn, work)
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
+            errors.append(exc)
+            held.set()
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=lane_a)
+    thread.start()
+    try:
+        assert held.wait(2.0), "lane A never took the lock"
+        db.insert_memory(lane_b, content="lane-b", embedding=vec, source="pi", tags=["b"])
+    finally:
+        thread.join(5)
+    assert not errors, errors
+
+    rows = lane_b.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    assert rows == 1, f"duplicate capture: {rows} rows for the same embedding"
+    stored = lane_b.execute("SELECT source, tags FROM memories").fetchone()
+    assert json.loads(stored["source"]) == ["hermes", "pi"]
+    assert json.loads(stored["tags"]) == ["a", "b"]
 
 
 def test_merge_failure_rolls_back_the_row_update(conn):
