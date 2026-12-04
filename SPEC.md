@@ -100,7 +100,26 @@ directory, full disk, unencodable path) the memory is still stored and the
 capture still reports success, with one warning per distinct failure cause.
 New trail directories are created `0700` and new day files `0600`; existing
 files keep their mode. The sidecar advances its cursor on a trail-only
-failure rather than re-summarizing the turn.
+failure rather than re-summarizing the turn (see §8).
+
+### 8. Sidecar Capture Cursor
+
+The sidecar captures each user→assistant turn once, so its per-session cursor
+is **prefix-safe**: it advances past every turn that was captured (or
+deliberately skipped as too short) and stops in front of the first turn that
+failed. A failed capture is therefore retried on its own — the turns before it
+are never re-summarized, and the turns after it wait instead of being captured
+now and captured again on the retry. A user message still waiting for its reply
+is not part of a turn, so its id is never consumed and the pair is picked up on
+a later poll.
+
+`capture_turn_to_memory` reports a deliberate skip by returning `None` and a
+failure by raising; the cursor rule keys on exactly that distinction.
+Consecutive failures back off per session from 60s to 1800s, held in memory by
+the running poll loop, so an expired API key costs one request per window
+instead of one per poll. Each attempt logs a warning naming the session, the
+held cursor position and the retry delay, and the next success logs the
+recovery.
 
 ---
 
