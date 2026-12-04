@@ -4,13 +4,15 @@ Loads the model transiently on query, re-ranks candidates, then unloads.
 Peak memory: ~200 MB while loaded, freed after each query.
 
 ``sentence-transformers`` is an optional extra. Reranking is a quality
-enhancement, never a prerequisite: when it is unavailable the recall pipeline
-runs on raw Tier 1 hybrid order instead of failing.
+enhancement, never a prerequisite: if the module is missing or broken, or the
+model cannot be loaded or scored, the recall pipeline falls back to raw Tier 1
+hybrid order for the rest of the process instead of failing.
 """
 
 from __future__ import annotations
 
 import logging
+import sys
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - import-time only
@@ -27,67 +29,111 @@ RERANK_CANDIDATES = 10
 # How many to keep after reranking
 RERANK_KEEP = 5
 
-# Install hint. This project is installed from a checkout, and the PyPI name
-# ``hpm`` belongs to an unrelated package — never recommend ``pip install hpm``.
-RERANKER_INSTALL_HINT = "pip install -e '.[reranker]' (or: pip install sentence-transformers)"
+
+def _pip_hint() -> str:
+    """Install command pinned to the interpreter that actually runs hpm.
+
+    The extra has to land in the interpreter that imports this module — for the
+    MCP server that is the python pinned in ``.mcp.json``, not whatever ``pip``
+    is first on ``PATH``. The package is named directly rather than via the
+    ``.[reranker]`` extra because the PyPI name ``hpm`` belongs to an unrelated
+    project, so ``pip install hpm[reranker]`` installs the wrong thing.
+    """
+    return f"{sys.executable} -m pip install sentence-transformers"
+
 
 # Singleton management
 _reranker: CrossEncoder | None = None
 
-# Flipped once the "reranking unavailable" warning has fired. The MCP server
-# reranks on every ``memory-find`` request in a process that lives for the whole
-# session, so warning per call would emit one identical line per request.
-_warned_unavailable = False
+# Why Tier 2 is off for this process, once it is off. Sticky on purpose for the
+# import and model-load stages: retrying a failed import — or a model download
+# that cannot reach the hub — on every query would stall the single-threaded MCP
+# dispatcher for the whole session. A failed *scoring* pass is not recorded here:
+# it unloads and is retried on the next query.
+_unavailable: BaseException | None = None
+
+# The one-shot warning. A later, different failure does not re-warn: the operator
+# only needs the reason once.
+_warned = False
 
 
-def _warn_unavailable(exc: BaseException) -> None:
-    """Log why reranking is off — once per process."""
-    global _warned_unavailable
-    if _warned_unavailable:
+def _warn(exc: BaseException, stage: str) -> None:
+    """Warn once per process about why Tier 2 is off or just failed."""
+    global _warned
+    if _warned:
         return
-    _warned_unavailable = True
+    _warned = True
 
-    if isinstance(exc, ModuleNotFoundError) and exc.name == "sentence_transformers":
+    absent = (
+        stage == "import"
+        and isinstance(exc, ModuleNotFoundError)
+        and exc.name == "sentence_transformers"
+    )
+    if absent:
         logger.warning(
-            "sentence-transformers is not installed — reranking disabled. Install with: %s",
-            RERANKER_INSTALL_HINT,
+            "sentence-transformers is not installed — reranking disabled. "
+            "Install it for this interpreter with: %s",
+            _pip_hint(),
         )
-    else:
-        # Installed but unusable (missing libtorch, ABI mismatch, renamed
-        # symbol): reporting "not installed" would send the operator to pip for a
-        # problem pip cannot fix.
+    elif stage == "import":
+        # Installed but unusable: missing libgomp/torch, an ABI mismatch, or a
+        # renamed symbol. Calling that "not installed" is a false diagnosis, and
+        # a plain install does not fix an ABI mismatch — hence --force-reinstall.
         logger.warning(
             "sentence-transformers failed to import (%s: %s) — reranking disabled. "
-            "Repair the install with: %s",
+            "Try: %s -m pip install --force-reinstall sentence-transformers",
             type(exc).__name__,
             exc,
-            RERANKER_INSTALL_HINT,
+            sys.executable,
+        )
+    else:
+        logger.warning(
+            "reranker model %s could not be used (%s: %s) — reranking disabled for "
+            "this process. Check that the model can be downloaded or is cached.",
+            RERANKER_MODEL,
+            type(exc).__name__,
+            exc,
         )
 
 
 def _get_reranker() -> CrossEncoder | None:
     """Load the cross-encoder model (lazy, transient).
 
-    Returns ``None`` when the ``reranker`` extra is absent or broken, in which
-    case the caller returns raw hybrid-search results instead of failing.
+    Returns ``None`` when Tier 2 is unavailable — the module is missing or
+    broken, or the model cannot be constructed — in which case the caller
+    returns raw hybrid-search results instead of failing.
     """
-    global _reranker
+    global _reranker, _unavailable
+
+    if _unavailable is not None:
+        return None
 
     try:
         from sentence_transformers import CrossEncoder
     except Exception as exc:  # an optional extra must never take down recall
-        _warn_unavailable(exc)
+        _unavailable = exc
+        _warn(exc, "import")
         return None
 
     if _reranker is None:
         logger.info("loading reranker model: %s", RERANKER_MODEL)
-        _reranker = CrossEncoder(RERANKER_MODEL, device="cpu")
+        try:
+            _reranker = CrossEncoder(RERANKER_MODEL, device="cpu")
+        except Exception as exc:
+            # Weights not cached and the hub is unreachable, broken torch, OOM.
+            _unavailable = exc
+            _warn(exc, "load")
+            return None
         logger.info("reranker loaded")
     return _reranker
 
 
 def unload() -> None:
-    """Unload the reranker model, freeing memory."""
+    """Unload the reranker model, freeing memory.
+
+    Does not clear :data:`_unavailable`: availability is a per-process fact, and
+    every caller calls this after each query.
+    """
     global _reranker
     _reranker = None
     logger.info("reranker unloaded")
@@ -120,7 +166,14 @@ def rerank(
         return candidates[:keep]
 
     pairs: list[Any] = [(query, str(c["content"])) for c in candidates]
-    scores = model.predict(pairs, show_progress_bar=False)
+    try:
+        scores = model.predict(pairs, show_progress_bar=False)
+    except Exception as exc:
+        # A failed score must not strand the ~200 MB model in a long-lived
+        # process, and must not take down recall either.
+        unload()
+        _warn(exc, "predict")
+        return candidates[:keep]
 
     for i, c in enumerate(candidates):
         c["rerank_score"] = float(scores[i])
