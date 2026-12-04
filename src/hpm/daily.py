@@ -6,11 +6,18 @@ as a plain-text backup and audit trail.
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config
+
+logger = logging.getLogger(__name__)
+
+# One warning per failure episode: the trail can be down for a long stretch, and
+# a per-capture warning would flood a sidecar's stderr. Reset by a success.
+_trail_warning_emitted = False
 
 
 def append_to_daily_log(
@@ -19,13 +26,14 @@ def append_to_daily_log(
     session_id: str | None = None,
     tags: list[str] | None = None,
     log_dir: str | None = None,
-) -> str:
+) -> str | None:
     """Append a memory entry to today's daily log file.
 
-    Returns the file path of the log.
+    The trail is a best-effort backup (contract #9): the caller's memory is
+    already committed, so an unwritable trail must not be reported as a failed
+    capture. Returns the log path, or ``None`` when the write failed.
     """
     log_dir_path = _resolve_log_dir(log_dir)
-    log_dir_path.mkdir(parents=True, exist_ok=True)
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     log_path = log_dir_path / f"{today}.md"
@@ -44,10 +52,36 @@ def append_to_daily_log(
 
     entry = "\n".join(entry_parts) + "\n"
 
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(entry)
+    try:
+        log_dir_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(entry)
+    except OSError as exc:
+        _warn_trail_unavailable(log_path, exc)
+        return None
 
+    _clear_trail_warning()
     return str(log_path)
+
+
+def _warn_trail_unavailable(log_path: Path, exc: OSError) -> None:
+    """Warn once per failure episode that the audit trail is not being written."""
+    global _trail_warning_emitted
+    if _trail_warning_emitted:
+        return
+    _trail_warning_emitted = True
+    logger.warning(
+        "daily audit trail unavailable (%s); memory kept, trail line dropped: %s",
+        exc,
+        log_path,
+    )
+
+
+def _clear_trail_warning() -> None:
+    """End the current failure episode so the next failure warns again."""
+    global _trail_warning_emitted
+    _trail_warning_emitted = False
 
 
 def _resolve_log_dir(override: str | None = None) -> Path:
