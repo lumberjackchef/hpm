@@ -191,7 +191,7 @@ make test      # pytest
 1. **Three memory jobs** — Storage, Injection, Recall. Separate concerns.
 2. **Immediate embedding** — Every turn embedded on capture (~20ms). No batch deferral.
 3. **Shared CLI bridge** — Any AI agent communicates with the vector store through the `hpm` CLI.
-4. **sqlite-vec with WAL** — WAL mode, busy_timeout=5000, exponential-backoff retry.
+4. **sqlite-vec with WAL** — WAL + `synchronous=NORMAL`, busy_timeout=1000, exponential-backoff retry (5 attempts), one atomic transaction per write.
 5. **Local embeddings** — Zero API cost, on-device CPU.
 6. **Daily log as backup** — Not the recall source.
 

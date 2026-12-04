@@ -171,10 +171,21 @@ before inserting:
 
 ### Write Retry
 
-SQLite `busy_timeout=100ms` (fail fast), Python retry with exponential
-backoff: 100ms → 200ms → 400ms → 800ms → 1600ms (5 attempts). This
-prevents write contention between concurrent agents (Hermes sidecar,
-CLI, future Pi extension) while keeping latency predictable.
+`busy_timeout=1000ms` lets SQLite itself absorb short waits. If a write still
+loses, Python retries the whole transaction with exponential backoff:
+100ms → 200ms → 400ms → 800ms (5 attempts), then raises `SQLITE_BUSY after 5
+retries`. Retries fire on SQLite's error *code* (`SQLITE_BUSY`, `SQLITE_LOCKED`,
+plus extended codes such as `SQLITE_BUSY_SNAPSHOT`); the `database is locked` /
+`database table is locked` wording is only a fallback for hand-built errors.
+
+Each write is one `BEGIN IMMEDIATE` … commit, and the retry wraps that whole
+unit. Taking the write lock up front means a lost race fails before any
+statement runs, so a retry restarts from a clean state; and if a statement
+fails part-way through, the rollback removes whatever it already wrote — a
+`memories` row never survives without its `memories_vec` row. Connections run
+WAL with `synchronous=NORMAL`: with `FULL`, commits fsync the WAL and hold the
+write lock for tens of milliseconds, which outlasts the retry budget once
+several writers compete.
 
 ---
 
@@ -416,11 +427,14 @@ calling `memory-find` — future: automatic pre-injection from the wiki index.
 - **Date:** Phase 1
 - **Context:** Multiple agents (Hermes sidecar, CLI, future Pi) may write
   concurrently. SQLite default journal mode blocks readers during writes.
-- **Decision:** WAL journal mode for concurrent reads/writes. Python-level
-  retry with exponential backoff (5 attempts, 100ms base) for SQLITE_BUSY.
+- **Decision:** WAL journal mode with `synchronous=NORMAL` for concurrent
+  reads/writes. Retry keyed on the SQLite error code (`SQLITE_BUSY`/`SQLITE_LOCKED`)
+  with exponential backoff (5 attempts, 100ms base), wrapping one
+  `BEGIN IMMEDIATE` … commit per write so multi-statement writes are atomic.
 - **Consequences:** +Near-zero write contention. +Readers never block on
-  writers. —Slightly larger journal file (WAL). Retry adds latency during
-  contention spikes.
+  writers. +A failed write leaves no half-applied row. —The last committed
+  turns can be lost on an OS crash (WAL + NORMAL does not fsync each commit);
+  the daily log is the audit trail. Retry adds latency during contention spikes.
 
 ### ADR-011: Wiki as Tier 0 Above the Vector Pipeline
 
