@@ -57,6 +57,15 @@ def test_busy_timeout(conn):
     assert timeout == 1000
 
 
+def test_synchronous_normal(conn):
+    """WAL pairs with synchronous=NORMAL so commits don't fsync per write.
+
+    1 == NORMAL. With FULL (2) a write lock is held for tens of milliseconds,
+    which outlasts the retry budget under concurrent writers.
+    """
+    assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+
 def test_insert_and_vector_query(conn):
     """Insert a memory and find it via vector similarity."""
     vec = np.array([0.1] * 384, dtype=np.float32)
@@ -131,6 +140,185 @@ def test_with_retry_success():
     """with_retry succeeds on first try."""
     result = db.with_retry(lambda: 42)
     assert result == 42
+
+
+def _sleeps(monkeypatch) -> list[float]:
+    """Record (and stub) the backoff sleeps so tests stay fast."""
+    recorded: list[float] = []
+    monkeypatch.setattr(db.time, "sleep", lambda s: recorded.append(s))
+    return recorded
+
+
+def _raise_locked(message: str = "database is locked") -> None:
+    """Raise the OperationalError CPython actually produces for SQLITE_BUSY."""
+    raise sqlite3.OperationalError(message)
+
+
+def test_with_retry_retries_database_is_locked(monkeypatch):
+    """A 'database is locked' OperationalError is retried, then succeeds."""
+    sleeps = _sleeps(monkeypatch)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            _raise_locked()
+        return "ok"
+
+    assert db.with_retry(flaky) == "ok"
+    assert len(calls) == 3
+    assert sleeps == [0.1, 0.2]
+
+
+def _coded_error(message: str, code: int) -> sqlite3.OperationalError:
+    """Build an OperationalError carrying the sqlite_errorcode CPython 3.11+ sets."""
+    exc = sqlite3.OperationalError(message)
+    exc.sqlite_errorcode = code  # type: ignore[attr-defined]
+    return exc
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, 517])
+def test_with_retry_retries_on_sqlite_errorcode(monkeypatch, code):
+    """Contention is decided by sqlite_errorcode, even when wording differs.
+
+    517 is SQLITE_BUSY_SNAPSHOT: the extended code shares the SQLITE_BUSY
+    primary code in its low byte.
+    """
+    _sleeps(monkeypatch)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 2:
+            raise _coded_error("unable to obtain write permission", code)
+        return "ok"
+
+    assert db.with_retry(flaky) == "ok"
+    assert len(calls) == 2
+
+
+def test_with_retry_does_not_retry_code_without_contention(monkeypatch):
+    """The error code is authoritative: SQLITE_ERROR is raised on attempt 0."""
+    sleeps = _sleeps(monkeypatch)
+    calls = []
+
+    def failing():
+        calls.append(1)
+        raise _coded_error("no such table: busy_log", sqlite3.SQLITE_ERROR)
+
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        db.with_retry(failing)
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_with_retry_exhausts_after_five_attempts(monkeypatch):
+    """Five failed attempts raise a labelled SQLITE_BUSY error, with full backoff."""
+    sleeps = _sleeps(monkeypatch)
+    calls = []
+
+    def always_locked():
+        calls.append(1)
+        _raise_locked("database table is locked")
+
+    with pytest.raises(sqlite3.OperationalError, match="SQLITE_BUSY after 5 retries"):
+        db.with_retry(always_locked)
+    assert len(calls) == 5
+    assert sleeps == [0.1, 0.2, 0.4, 0.8]
+
+
+class _FailingConn:
+    """Connection proxy that raises when SQL containing *marker* is executed."""
+
+    def __init__(self, conn, marker: str):
+        self._conn = conn
+        self._marker = marker
+
+    def execute(self, sql, params=()):
+        if self._marker in sql:
+            raise RuntimeError("forced mid-write failure")
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _orphan_memory_count(conn) -> int:
+    """Memories rows with no matching vector row."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM memories "
+        "WHERE rowid NOT IN (SELECT rowid FROM memories_vec)"
+    ).fetchone()[0]
+
+
+def test_insert_failure_leaves_no_orphan_memory(conn):
+    """A failure between the row and vector writes rolls the row back too."""
+    failing = _FailingConn(conn, "INSERT INTO memories_vec")
+    with pytest.raises(RuntimeError, match="forced mid-write failure"):
+        db.insert_memory(
+            failing,
+            content="orphan candidate",
+            embedding=np.zeros(384, dtype=np.float32),
+        )
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+    assert _orphan_memory_count(conn) == 0
+
+
+class _BusyCommitConn:
+    """Connection proxy whose first commit carrying a new row reports contention."""
+
+    def __init__(self, conn, content: str):
+        self._conn = conn
+        self._content = content
+        self._failed = False
+
+    def execute(self, sql, params=()):
+        return self._conn.execute(sql, params)
+
+    def commit(self):
+        if not self._failed:
+            stored = self._conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE content = ?", (self._content,)
+            ).fetchone()[0]
+            if stored:
+                self._failed = True
+                raise _coded_error("database is locked", sqlite3.SQLITE_BUSY)
+        self._conn.commit()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_contended_commit_retries_without_duplicating_the_row(conn, monkeypatch):
+    """A busy commit is retried as a whole transaction, not replayed mid-way."""
+    _sleeps(monkeypatch)
+    busy = _BusyCommitConn(conn, "commit was contended")
+    mem_id = db.insert_memory(
+        busy, content="commit was contended", embedding=np.zeros(384, dtype=np.float32)
+    )
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
+    assert db.get_memory_by_id(conn, mem_id)["content"] == "commit was contended"
+    assert _orphan_memory_count(conn) == 0
+
+
+def test_merge_failure_rolls_back_the_row_update(conn):
+    """A failed vector update must not leave the merged content committed."""
+    vec = np.zeros(384, dtype=np.float32)
+    mem_id = db.insert_memory(conn, content="original content", embedding=vec)
+    before = db.get_memory_by_id(conn, mem_id)
+
+    failing = _FailingConn(conn, "UPDATE memories_vec")
+    with pytest.raises(RuntimeError, match="forced mid-write failure"):
+        db.insert_memory(
+            failing, content="rewritten content", embedding=vec,
+            source="pi", tags=["topic:new"],
+        )
+
+    after = db.get_memory_by_id(conn, mem_id)
+    assert after["content"] == before["content"]
+    assert after["source"] == ["hermes"]
+    assert after["tags"] == []
+    assert _orphan_memory_count(conn) == 0
 
 
 def test_get_memory_by_id_not_found(conn):

@@ -23,9 +23,17 @@ from . import config
 T = TypeVar("T")
 
 
-# WAL + busy timeout from the immutable architecture (req #5)
+# WAL + busy timeout from the immutable architecture (req #5).
+# synchronous=NORMAL is SQLite's documented companion to WAL: commits stop
+# fsyncing the WAL on every write, so a write lock is held for microseconds
+# instead of tens of milliseconds. With FULL, eight concurrent writers spend
+# longer than the whole retry budget waiting on each other's fsyncs — the
+# contention the retry loop exists to absorb. The trade-off is bounded: an OS
+# crash can lose the last few committed turns, never the database (the daily
+# log is the audit trail).
 _PRAGMAS = """
 PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=1000;
 PRAGMA foreign_keys=ON;
 """
@@ -147,6 +155,24 @@ _MAX_RETRIES = 5
 _BASE_DELAY_MS = 100
 
 
+def _is_contention(exc: sqlite3.OperationalError) -> bool:
+    """Return True if *exc* is SQLite write contention (SQLITE_BUSY/LOCKED).
+
+    CPython ≥3.11 attaches ``sqlite_errorcode`` to every sqlite3 error, so the
+    numeric code is authoritative: SQLITE_BUSY is 5 and SQLITE_LOCKED is 6, and
+    extended codes (e.g. SQLITE_BUSY_SNAPSHOT 517) share that value in their low
+    byte. Wording is only a fallback for errors built by hand or by older
+    Pythons, and it must accept both of SQLite's wordings — ``database is
+    locked`` (BUSY) and ``database table is locked`` (LOCKED); neither contains
+    the word "busy".
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    msg = str(exc).lower()
+    return "busy" in msg or "locked" in msg
+
+
 def with_retry(fn: Callable[[], T]) -> T:
     """Execute *fn* with exponential backoff on SQLITE_BUSY.
 
@@ -159,7 +185,7 @@ def with_retry(fn: Callable[[], T]) -> T:
         try:
             return fn()
         except sqlite3.OperationalError as exc:
-            if "busy" not in str(exc).lower():
+            if not _is_contention(exc):
                 raise
             last_exc = exc
             if attempt < _MAX_RETRIES - 1:
@@ -168,6 +194,39 @@ def with_retry(fn: Callable[[], T]) -> T:
     raise sqlite3.OperationalError(
         f"SQLITE_BUSY after {_MAX_RETRIES} retries"
     ) from last_exc
+
+
+def run_in_write_transaction(conn: "sqlite3.Connection", work: Callable[[], T]) -> T:
+    """Run *work* as one ``BEGIN IMMEDIATE`` transaction, retrying the whole unit.
+
+    Taking the write lock up front means a lost race fails at ``BEGIN`` —
+    before any statement has run — so a retry restarts a transaction that
+    touched nothing. It also makes multi-statement writes atomic: if *work*
+    raises part-way through, everything it wrote is rolled back rather than
+    leaving a memory row without its vector row (or vice versa).
+
+    ``conn`` may carry an implicit transaction from an earlier statement; the
+    write helpers own their transaction boundary, so any such transaction is
+    committed first.
+    """
+    return with_retry(lambda: _attempt_write(conn, work))
+
+
+def _attempt_write(conn: "sqlite3.Connection", work: Callable[[], T]) -> T:
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        result = work()
+        # Inside the try: a busy commit leaves the transaction open, so roll it
+        # back before retrying — otherwise the retry replays *work* on top of
+        # its own half-applied writes.
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return result
 
 
 # ── Dedup & Conflict Resolution ───────────────────────────────────────────
@@ -233,25 +292,35 @@ def _merge_existing(
     tags_json = json.dumps(combined_tags)
 
     now = _now()
-
-    with_retry(lambda: conn.execute(
-        "UPDATE memories SET source = ?, timestamp = ?, tags = ?, "
-        "content = ?, decay_score = 1.0, session_id = COALESCE(?, session_id) "
-        "WHERE id = ?",
-        (sources_json, now, tags_json, content, session_id, existing_id),
-    ))
-
-    # Update vector and FTS5 (triggers handle FTS)
-    rid = conn.execute(
-        "SELECT rowid FROM memories WHERE id = ?", (existing_id,)
-    ).fetchone()["rowid"]
     vec_bytes = serialize_vector(embedding)
-    with_retry(lambda: conn.execute(
-        "UPDATE memories_vec SET embedding = ? WHERE rowid = ?",
-        (vec_bytes, rid),
-    ))
 
-    with_retry(lambda: conn.commit())
+    def write() -> None:
+        conn.execute(
+            "UPDATE memories SET source = ?, timestamp = ?, tags = ?, "
+            "content = ?, decay_score = 1.0, session_id = COALESCE(?, session_id) "
+            "WHERE id = ?",
+            (sources_json, now, tags_json, content, session_id, existing_id),
+        )
+        row = conn.execute(
+            "SELECT rowid FROM memories WHERE id = ?", (existing_id,)
+        ).fetchone()
+        if row is None:
+            raise RuntimeError(
+                f"memory {existing_id} disappeared before its vector was updated"
+            )
+        # Update vector and FTS5 (triggers handle FTS). A memory stored without
+        # a vector row is repaired here rather than left orphaned.
+        cur = conn.execute(
+            "UPDATE memories_vec SET embedding = ? WHERE rowid = ?",
+            (vec_bytes, row["rowid"]),
+        )
+        if cur.rowcount == 0:
+            conn.execute(
+                "INSERT INTO memories_vec (rowid, embedding) VALUES (?, ?)",
+                (row["rowid"], vec_bytes),
+            )
+
+    run_in_write_transaction(conn, write)
     return existing_id  # type: ignore[no-any-return]
 
 
@@ -269,23 +338,28 @@ def _insert_new(
     ts = _now()
     sources_json = json.dumps([source])
     tags_json = json.dumps(tags or [])
-
-    with_retry(lambda: conn.execute(
-        "INSERT INTO memories (id, content, source, session_id, timestamp, tags, "
-        "access_scope, last_accessed) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (mem_id, content, sources_json, session_id, ts, tags_json, access_scope, ts),
-    ))
-
-    rowid = conn.execute("SELECT rowid FROM memories WHERE id = ?", (mem_id,)).fetchone()["rowid"]
     vec_bytes = serialize_vector(embedding)
 
-    with_retry(lambda: conn.execute(
-        "INSERT INTO memories_vec (rowid, embedding) VALUES (?, ?)",
-        (rowid, vec_bytes),
-    ))
+    def write() -> None:
+        conn.execute(
+            "INSERT INTO memories (id, content, source, session_id, timestamp, tags, "
+            "access_scope, last_accessed) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (mem_id, content, sources_json, session_id, ts, tags_json, access_scope, ts),
+        )
+        row = conn.execute(
+            "SELECT rowid FROM memories WHERE id = ?", (mem_id,)
+        ).fetchone()
+        if row is None:
+            raise RuntimeError(
+                f"memory {mem_id} vanished before its vector was written"
+            )
+        conn.execute(
+            "INSERT INTO memories_vec (rowid, embedding) VALUES (?, ?)",
+            (row["rowid"], vec_bytes),
+        )
 
-    with_retry(lambda: conn.commit())
+    run_in_write_transaction(conn, write)
     return mem_id
 
 
