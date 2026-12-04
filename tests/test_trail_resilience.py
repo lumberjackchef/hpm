@@ -114,8 +114,8 @@ def test_sidecar_returns_the_id_when_trail_is_unwritable(unwritable_trail, monke
     finally:
         conn.close()
 
-    # None means "capture failed" to the sidecar, which then holds the cursor
-    # and re-summarizes the same turn on every poll.
+    # A raise means "capture failed" to the sidecar, which then holds the cursor
+    # and re-summarizes the same turn; a trail failure must not turn into one.
     assert mem_id is not None
     assert list(unwritable_trail.iterdir()) == []
 

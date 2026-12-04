@@ -12,8 +12,9 @@ import json
 import logging
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import config, daily, summarize
 from . import db as db_module
@@ -25,6 +26,30 @@ STATE_DB = Path.home() / ".hermes" / "state.db"
 CURSOR_FILE = config.HPM_DIR / ".sidecar-cursor.json"
 
 POLL_INTERVAL = 5.0  # seconds between polls
+
+# A capture that fails must not be retried on every poll: an expired API key
+# would otherwise spend a request every 5 seconds, forever. Attempts back off
+# from a minute up to half an hour, per session, and the wait is held in memory
+# by the poll loop (a restart is an operator action, and may as well retry now).
+RETRY_BASE_SECONDS = 60.0
+RETRY_MAX_SECONDS = 1800.0
+
+
+@dataclass(frozen=True)
+class Failure:
+    """A session's consecutive capture failures and when it may be retried."""
+
+    attempts: int
+    retry_at: float
+    error: str
+
+
+def _next_failure(previous: Failure | None, exc: BaseException, now: float) -> Failure:
+    """Return the failure record for an attempt made at *now*."""
+    attempts = 1 if previous is None else previous.attempts + 1
+    delay = min(RETRY_BASE_SECONDS * 2 ** (attempts - 1), RETRY_MAX_SECONDS)
+    return Failure(attempts, now + delay, f"{type(exc).__name__}: {exc}")
+
 
 # ── Cursor management ────────────────────────────────────────────────────
 
@@ -89,15 +114,23 @@ def get_latest_messages(
     return all_results
 
 
-def build_turns(
-    messages: list[dict[str, Any]],
-    cursor: dict[str, int],
-) -> list[tuple[str, str, str, str]]:
+class Turn(NamedTuple):
+    """One user→assistant exchange, with the id of the message that closes it."""
+
+    session_id: str
+    session_title: str
+    user_content: str
+    assistant_content: str
+    last_message_id: int
+
+
+def build_turns(messages: list[dict[str, Any]]) -> list[Turn]:
     """Group messages into user→assistant turns.
 
-    Returns list of ``(session_id, session_title, user_content, assistant_content)``.
+    A user message with no reply yet stays pending: it is not part of a turn,
+    so its id is never consumed and the next poll picks the pair up again.
     """
-    turns: list[tuple[str, str, str, str]] = []
+    turns: list[Turn] = []
     pending: dict[str, dict[str, Any]] = {}
 
     for msg in messages:
@@ -110,7 +143,7 @@ def build_turns(
         elif role == "assistant" and content and sess in pending:
             user_msg = pending.pop(sess)
             title = msg.get("session_title") or ""
-            turns.append((sess, title, user_msg["content"], content))
+            turns.append(Turn(sess, title, user_msg["content"], content, msg["id"]))
 
     return turns
 
@@ -132,6 +165,15 @@ def capture_turn_to_memory(
 
     Args:
         conn: Optional shared connection. If omitted, opens and closes one.
+
+    Returns:
+        The stored memory id, or ``None`` when the turn is too short to be
+        worth capturing — a deliberate skip, not a failure.
+
+    Raises:
+        Whatever summarization, embedding or storage raised. The sidecar tells
+        a skip from a failure by this: a ``None`` return consumes the turn, an
+        exception holds the cursor in front of it.
     """
     turn_text = f"User: {user_content}\n\nAssistant: {assistant_content}"
     if len(turn_text.strip()) < 20:
@@ -176,9 +218,6 @@ def capture_turn_to_memory(
         logger.info("captured %s for session %s", mem_id, session_id)
         return mem_id
 
-    except Exception:
-        logger.exception("capture failed for session %s", session_id)
-        return None
     finally:
         if close_on_exit:
             local_conn.close()
@@ -219,6 +258,7 @@ def run_sidecar(
         )
 
     cursor = _load_cursor()
+    failures: dict[str, Failure] = {}
     logger.info("sidecar starting (cursor: %s)", cursor)
 
     # Phase C: Log wiki index summary on start
@@ -226,7 +266,7 @@ def run_sidecar(
 
     while True:
         try:
-            _poll_once(cursor)
+            _poll_once(cursor, failures)
         except Exception:
             logger.exception("poll cycle failed")
 
@@ -270,53 +310,95 @@ def _log_wiki_summary() -> None:
         logger.info("wiki: %d pages, run `hpm wiki lint` for details", page_count)
 
 
-def _poll_once(cursor: dict[str, int]) -> None:
-    """Execute a single poll cycle. Uses one DB connection for all captures."""
+def _poll_once(
+    cursor: dict[str, int],
+    failures: dict[str, Failure] | None = None,
+    now: float | None = None,
+) -> None:
+    """Execute a single poll cycle. Uses one DB connection for all captures.
+
+    The cursor advances past every turn that was captured (or deliberately
+    skipped as too short) and stops in front of the first turn that failed. A
+    failed turn is therefore retried on its own: the turns before it are never
+    re-summarized, and the turns after it wait instead of being captured twice.
+
+    ``failures`` is the poll loop's memory of consecutive capture failures, so
+    a session that keeps failing is retried on an exponential backoff rather
+    than once per poll. ``now`` is a monotonic clock seam for tests.
+    """
     if not STATE_DB.exists():
         logger.debug("state.db not found at %s", STATE_DB)
         return
 
+    if now is None:
+        now = time.monotonic()
+    if failures is None:
+        failures = {}
+
     state_conn = get_state_connection()
     try:
         messages = get_latest_messages(state_conn, cursor)
-        if not messages:
-            return
-
-        turns = build_turns(messages, cursor)
-        if not turns:
-            return
-
-        # Use a single hpm connection for all captures in this cycle
-        hpm_conn = db_module.get_connection()
-        db_module.init_db(hpm_conn)
-        failed_sessions: set[str] = set()
-        try:
-            for sess_id, title, user_content, assistant_content in turns:
-                captured = capture_turn_to_memory(
-                    user_content, assistant_content, sess_id, title, conn=hpm_conn
-                )
-                if captured is None:
-                    failed_sessions.add(sess_id)
-        finally:
-            hpm_conn.close()
-
-        if failed_sessions:
-            # Hold those sessions' cursors so the turn is retried instead of
-            # dropped: a capture that exhausted its retry budget used to look
-            # like a successful cycle.
-            logger.warning(
-                "held cursor for %d session(s) after failed captures",
-                len(failed_sessions),
-            )
-
-        # Update per-session cursor positions
-        for m in messages:
-            sid = m["session_id"]
-            mid = m["id"]
-            if sid in failed_sessions:
-                continue
-            if cursor.get(sid, 0) < mid:
-                cursor[sid] = mid
-        _save_cursor(cursor)
     finally:
         state_conn.close()
+
+    if not messages:
+        return
+
+    turns = build_turns(messages)
+    if not turns:
+        return
+
+    # Sessions that must not be attempted again in this cycle: one turn failed,
+    # or an earlier failure is still cooling down. Later turns of a session wait
+    # for the held one — capturing them now would duplicate them on the retry.
+    blocked: set[str] = set()
+
+    # Use a single hpm connection for all captures in this cycle
+    hpm_conn = db_module.get_connection()
+    db_module.init_db(hpm_conn)
+    try:
+        for turn in turns:
+            sid = turn.session_id
+            if sid in blocked:
+                continue
+
+            failure = failures.get(sid)
+            if failure is not None and failure.retry_at > now:
+                blocked.add(sid)
+                continue
+
+            try:
+                capture_turn_to_memory(
+                    turn.user_content,
+                    turn.assistant_content,
+                    sid,
+                    turn.session_title,
+                    conn=hpm_conn,
+                )
+            except Exception as exc:
+                failure = _next_failure(failure, exc, now)
+                failures[sid] = failure
+                blocked.add(sid)
+                logger.warning(
+                    "capture failed for session %s (attempt %d, cursor held at %d):"
+                    " %s — retry in %ds",
+                    sid,
+                    failure.attempts,
+                    cursor.get(sid, 0),
+                    failure.error,
+                    round(failure.retry_at - now),
+                    exc_info=exc,
+                )
+                continue
+
+            if failure is not None:
+                logger.info("capture recovered for session %s", sid)
+                failures.pop(sid, None)
+
+            cursor[sid] = max(cursor.get(sid, 0), turn.last_message_id)
+    finally:
+        hpm_conn.close()
+        # Persist per-turn progress even if something unexpected escapes: a
+        # captured turn must not be paid for twice.
+        _save_cursor(cursor)
+
