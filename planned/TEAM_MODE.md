@@ -79,7 +79,7 @@ The `embedding` column in libSQL is stored inline in the main table (as a `FLOAT
 
 | Component | What |
 |---|---|
-| **Dependency** | Add `libsql-client` (or `libsql-experimental`) Python package as optional dependency — `pip install hpm[turso]` |
+| **Dependency** | Add `libsql-client` (or `libsql-experimental`) as a new optional-dependency extra `turso` in `pyproject.toml`, then install it from the checkout with `pip install -e '.[turso]'` (never `pip install hpm[...]`: the PyPI name `hpm` is an unrelated package) |
 | **Backend class** | New `TursoBackend` in `src/hpm/backend.py` that implements the same `Backend` protocol as the local SQLite path, but connects to a Turso DB via `libsql://` URL using token auth |
 | **Vector search** | Uses libSQL's native `vector_top_k()` function instead of sqlite-vec's `vec0` virtual table. Same distance metric (cosine), same vector format (float32[384]). |
 | **Schema** | Single `memories` table with inline `embedding` column + `libsql_vector_idx`. `team_id TEXT NOT NULL` on every row for RLS. |

@@ -21,7 +21,7 @@ hpm capture "User: what's the capital of France? Assistant: Paris" --tags topic:
 hpm query "weather fact"
 hpm query "capital city" --mode vector
 
-# Full recall pipeline: hybrid search → reranker → cited answer
+# Full recall pipeline: hybrid search → reranker (optional) → cited answer
 hpm answer "weather fact"
 
 # Run auto-capture daemon
@@ -54,9 +54,17 @@ Conversation turn
 ```
 User query
   → Tier 1: Hybrid search (vector cosine + BM25 keyword)
-  → Tier 2: Cross-encoder reranker (transient load, ~200MB)
+  → Tier 2: Cross-encoder reranker (transient load, ~200MB) — optional
   → Tier 3: Cited-answer synthesis via configured LLM provider
 ```
+
+Tier 2 needs the `sentence-transformers` extra (`pip install -e '.[reranker]'`,
+or `hpm answer --no-rerank` to skip it deliberately). On a stock install it is
+off: recall answers from the Tier 1 hybrid order, and the first query logs one
+warning naming the install command for the running interpreter. It does not fail
+the query — a missing extra, an unreachable model and a failed scoring pass all
+fall back to Tier 1. A missing/broken module stays off until the process
+restarts; a load or scoring failure pauses Tier 2 for 60s and is retried.
 
 ### Auto-Capture (Sidecar)
 
@@ -166,7 +174,7 @@ src/hpm/
     git_cli.py    `hpm wiki git <args>` CLI wrapper
     types.py      Frontmatter parsing, slugs, atomic write, index
 hpm_mcp_server.py  MCP server for AI agent integration
-tests/            pytest suite (137 tests)
+tests/            pytest suite (155 tests)
 ```
 
 ## Development
