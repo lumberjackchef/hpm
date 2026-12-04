@@ -79,6 +79,7 @@ def test_rerank_degrades_when_sentence_transformers_missing(monkeypatch, caplog)
     raise ``ImportError`` regardless of whether the extra is installed locally.
     """
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    monkeypatch.setattr(rerank, "_warned_absent", False)
     candidates = [
         {"id": "1", "content": "short"},
         {"id": "2", "content": "a considerably longer piece of content"},
@@ -100,6 +101,29 @@ def test_rerank_degrades_when_sentence_transformers_missing(monkeypatch, caplog)
 def test_get_reranker_returns_none_when_sentence_transformers_missing(monkeypatch):
     """The loader signals absence with ``None`` instead of raising."""
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    monkeypatch.setattr(rerank, "_warned_absent", False)
     monkeypatch.setattr(rerank, "_reranker", FakeCrossEncoder())
     assert rerank._get_reranker() is None
+
+
+def test_missing_reranker_warning_fires_once_per_process(monkeypatch, caplog):
+    """The warning is per-process, not per query.
+
+    ``hpm_mcp_server.py`` reranks on every ``memory_answer`` call in a process
+    that lives for the whole session; warning per call would write an identical
+    stderr line per request. ``unload()`` must not re-arm it either — every
+    caller calls ``unload()`` after each query.
+    """
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    monkeypatch.setattr(rerank, "_warned_absent", False)
+    candidates = [{"id": "1", "content": "content"}]
+
+    with caplog.at_level(logging.WARNING, logger="hpm.rerank"):
+        rerank.rerank("query", candidates)
+        rerank.unload()
+        rerank.rerank("query", [{"id": "2", "content": "content"}])
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "sentence-transformers not installed" in warnings[0].getMessage()
 

@@ -23,6 +23,11 @@ RERANK_KEEP = 5
 # Singleton management
 _reranker: Any | None = None
 
+# Flipped once the absent-extra warning has fired. The MCP server is a
+# long-lived process that reranks on every `memory_answer` call, so warning per
+# call would emit one identical line per request forever.
+_warned_absent = False
+
 
 def _get_reranker() -> Any | None:
     """Load the cross-encoder model (lazy, transient).
@@ -31,16 +36,19 @@ def _get_reranker() -> Any | None:
     ``reranker`` optional dependency), in which case the caller skips
     reranking and returns raw hybrid-search results.
     """
+    global _reranker, _warned_absent
+
     try:
         from sentence_transformers import CrossEncoder
     except ImportError:
-        logger.warning(
-            "sentence-transformers not installed — reranking disabled. "
-            "Install with: pip install 'hpm[reranker]'"
-        )
+        if not _warned_absent:
+            _warned_absent = True
+            logger.warning(
+                "sentence-transformers not installed — reranking disabled. "
+                "Install with: pip install 'hpm[reranker]'"
+            )
         return None
 
-    global _reranker
     if _reranker is None:
         logger.info("loading reranker model: %s", RERANKER_MODEL)
         _reranker = CrossEncoder(RERANKER_MODEL, device="cpu")
