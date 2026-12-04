@@ -287,18 +287,32 @@ def _poll_once(cursor: dict[str, int]) -> None:
         # Use a single hpm connection for all captures in this cycle
         hpm_conn = db_module.get_connection()
         db_module.init_db(hpm_conn)
+        failed_sessions: set[str] = set()
         try:
             for sess_id, title, user_content, assistant_content in turns:
-                capture_turn_to_memory(
+                captured = capture_turn_to_memory(
                     user_content, assistant_content, sess_id, title, conn=hpm_conn
                 )
+                if captured is None:
+                    failed_sessions.add(sess_id)
         finally:
             hpm_conn.close()
+
+        if failed_sessions:
+            # Hold those sessions' cursors so the turn is retried instead of
+            # dropped: a capture that exhausted its retry budget used to look
+            # like a successful cycle.
+            logger.warning(
+                "held cursor for %d session(s) after failed captures",
+                len(failed_sessions),
+            )
 
         # Update per-session cursor positions
         for m in messages:
             sid = m["session_id"]
             mid = m["id"]
+            if sid in failed_sessions:
+                continue
             if cursor.get(sid, 0) < mid:
                 cursor[sid] = mid
         _save_cursor(cursor)

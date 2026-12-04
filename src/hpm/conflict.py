@@ -130,7 +130,12 @@ def judge_pair(
             temperature=0.1,
         )
     except Exception as exc:
-        logger.warning("LLM call failed for pair %s / %s: %s", newer["id"], older["id"], exc)
+        # Exception type only: provider text can carry URLs, query strings or
+        # credentials (rerank._describe redacts for the same reason).
+        logger.warning(
+            "LLM call failed for pair %s / %s: %s",
+            newer["id"][:8], older["id"][:8], type(exc).__name__,
+        )
         return "UNRELATED"  # safe fallback — don't falsely flag
 
     # Extract the judgment keyword using word-boundary matching
@@ -143,11 +148,16 @@ def judge_pair(
         logger.warning(
             "LLM returned empty content for pair %s / %s "
             "(max_tokens likely consumed by reasoning) - treating as UNRELATED",
-            newer["id"],
-            older["id"],
+            newer["id"][:8],
+            older["id"][:8],
         )
     else:
-        logger.warning("Unexpected LLM response for pair: %r", response[:100])
+        # Not the response body: it is generated from memory content.
+        logger.warning(
+            "unexpected LLM verdict for pair %s / %s",
+            newer["id"][:8],
+            older["id"][:8],
+        )
     return "UNRELATED"
 
 

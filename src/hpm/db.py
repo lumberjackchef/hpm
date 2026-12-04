@@ -5,6 +5,7 @@ and the core CRUD operations for memory entries.
 """
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -21,6 +22,8 @@ import sqlite_vec
 from . import config
 
 T = TypeVar("T")
+
+logger = logging.getLogger(__name__)
 
 
 # WAL + busy timeout from the immutable architecture (req #5). WAL is what
@@ -116,18 +119,20 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
-    _apply_pragmas(conn)
+    _apply_pragmas(conn, path)
     return conn
 
 
-def _apply_pragmas(conn: "sqlite3.Connection") -> None:
+def _apply_pragmas(conn: "sqlite3.Connection", path: str) -> None:
     """Set WAL, busy timeout and FK enforcement on a fresh connection.
 
-    ``PRAGMA journal_mode`` returns the mode SQLite actually ended up in, so
-    the result is read rather than assumed: a database that cannot reach WAL
-    (``:memory:``, a read-only directory, a filesystem without shared memory)
-    stays in rollback-journal mode, where ``synchronous=NORMAL`` would open a
-    power-loss corruption window. Those connections keep SQLite's FULL default.
+    ``PRAGMA journal_mode`` returns the mode SQLite actually reached, so the
+    result is read rather than assumed: a database that cannot enter WAL
+    (``:memory:``, a filesystem without shared memory such as NFS/SMB) stays in
+    rollback-journal mode, where ``synchronous=NORMAL`` would open a
+    power-loss corruption window. Those connections keep SQLite's FULL default,
+    and the fallback is announced: under rollback-journal, readers block
+    writers and the busy_timeout + retry design no longer covers the load.
     """
     mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
     for stmt in _PRAGMAS.strip().split(";"):
@@ -136,11 +141,13 @@ def _apply_pragmas(conn: "sqlite3.Connection") -> None:
             conn.execute(s)
     if str(mode).lower() == "wal":
         # Companion to WAL: commits stop fsyncing every write, so a write lock
-        # is held for microseconds. With FULL, concurrent writers spend longer
-        # than the whole retry budget waiting on each other's fsyncs. The
-        # trade-off: an OS crash can lose the last committed turns, never the
-        # database (the daily log is the audit trail).
+        # is held for microseconds instead of tens of milliseconds.
         conn.execute("PRAGMA synchronous=NORMAL")
+    elif path != ":memory:":
+        logger.warning(
+            "journal_mode is %r, not WAL, for %s: concurrent readers will block "
+            "the writer and commits stay at synchronous=FULL", mode, path,
+        )
 
 
 def init_db(conn: "sqlite3.Connection") -> None:
@@ -171,7 +178,7 @@ class RetryExhausted(sqlite3.OperationalError):
 
     A distinct type so a *nested* ``with_retry`` does not retry an already
     exhausted unit: five attempts are the budget, and a caller wrapping this
-    call would otherwise multiply it (5 × 5 attempts, ~9s of backoff).
+    call would otherwise multiply it (5 × 5 attempts, ~6.5 s each).
     """
 
 
@@ -198,9 +205,10 @@ def _is_contention(exc: sqlite3.OperationalError) -> bool:
 def with_retry(fn: Callable[[], T]) -> T:
     """Execute *fn* with exponential backoff on SQLITE_BUSY.
 
-    Usage::
+    For a single statement this is enough; for a write that spans statements
+    use :func:`run_in_write_transaction`, which retries the whole transaction::
 
-        with_retry(lambda: conn.execute("INSERT INTO ...", params))
+        with_retry(lambda: conn.execute("SELECT ..."))
     """
     last_exc: Exception | None = None
     for attempt in range(_MAX_RETRIES):
@@ -250,6 +258,12 @@ def _attempt_write(conn: "sqlite3.Connection", work: Callable[[], T]) -> T:
     conn.execute("BEGIN IMMEDIATE")
     try:
         result = work()
+        if not conn.in_transaction:
+            raise RuntimeError(
+                "work() committed the transaction it was given; only "
+                "run_in_write_transaction() may commit, otherwise a later "
+                "failure cannot undo the work"
+            )
         # Inside the try: a busy commit leaves the transaction open, so roll it
         # back before retrying — otherwise the retry replays *work* on top of
         # its own half-applied writes.
@@ -354,15 +368,16 @@ def _merge_existing(
         existing_sources.append(source)
 
     # Combine tags
-    existing_tags = json.loads(row["tags"] or "[]")
+    existing_tags = _parse_tags(row["tags"])
     combined_tags = list(dict.fromkeys(existing_tags + (tags or [])))
 
+    now = _now()
     conn.execute(
-        "UPDATE memories SET source = ?, timestamp = ?, tags = ?, "
-        "content = ?, decay_score = 1.0, session_id = COALESCE(?, session_id) "
+        "UPDATE memories SET source = ?, timestamp = ?, last_accessed = ?, "
+        "tags = ?, content = ?, decay_score = 1.0, session_id = COALESCE(?, session_id) "
         "WHERE id = ?",
         (
-            json.dumps(existing_sources), _now(), json.dumps(combined_tags),
+            json.dumps(existing_sources), now, now, json.dumps(combined_tags),
             content, session_id, existing_id,
         ),
     )
@@ -385,8 +400,9 @@ def _insert_new(
 ) -> str:
     """Insert a brand-new memory entry.
 
-    Must be called inside :func:`run_in_write_transaction`; the id and
-    timestamp are generated before the write so a retried attempt is identical.
+    Must be called inside :func:`run_in_write_transaction`. The id and
+    timestamp are generated once per attempt; because the failed attempt is
+    rolled back first, the previous attempt's id never reaches the database.
     """
     mem_id = str(uuid.uuid4())
     ts = _now()
@@ -419,6 +435,24 @@ def _parse_source_array(source_val: str | list[str]) -> list[str]:
     except (json.JSONDecodeError, TypeError):
         # Legacy: single-source string
         return [source_val] if source_val else []
+
+
+def _parse_tags(tags_val: str | list[str] | None) -> list[str]:
+    """Parse the tags column, tolerating rows that are not JSON.
+
+    v1 wrote ``tags`` as a JSON array, but hand-edited rows and some legacy
+    exports hold a plain comma list; a JSONDecodeError there would kill every
+    read *and* every capture that merges into that row.
+    """
+    if isinstance(tags_val, list):
+        return tags_val
+    if not tags_val:
+        return []
+    try:
+        parsed = json.loads(tags_val)
+    except json.JSONDecodeError:
+        return [t.strip() for t in tags_val.split(",") if t.strip()]
+    return [str(t) for t in parsed] if isinstance(parsed, list) else [str(parsed)]
 
 
 # ── Legacy compatibility ──────────────────────────────────────────────────
@@ -468,9 +502,7 @@ def query_vector(
     ).fetchall())
 
     results = [_row_to_dict(r) for r in rows]
-    for r in results:
-        reinforce(conn, r["id"])
-    conn.commit()
+    _reinforce_all(conn, [r["id"] for r in results])
     return results
 
 
@@ -497,9 +529,7 @@ def query_keyword(
     ).fetchall())
 
     results = [_row_to_dict(r) for r in rows]
-    for r in results:
-        reinforce(conn, r["id"])
-    conn.commit()
+    _reinforce_all(conn, [r["id"] for r in results])
     return results
 
 
@@ -585,9 +615,9 @@ def get_memory_by_id(conn: "sqlite3.Connection", mem_id: str) -> dict[str, Any] 
 
 def _row_to_dict(row: "sqlite3.Row") -> dict[str, Any]:
     d = dict(row)
-    # Parse tags from JSON
+    # Parse tags from JSON (tolerating legacy comma lists)
     if isinstance(d.get("tags"), str):
-        d["tags"] = json.loads(d["tags"])
+        d["tags"] = _parse_tags(d["tags"])
     # Parse source from JSON array (or legacy single string)
     if "source" in d:
         d["source"] = _parse_source_array(d["source"])
@@ -676,14 +706,36 @@ EVICTION_THRESHOLD = 0.25
 def reinforce(conn: "sqlite3.Connection", mem_id: str) -> None:
     """Reset decay_score to 1.0 and update last_accessed for a memory entry.
 
-    Called automatically when a memory is retrieved in a query.
+    A single-row helper: it does not commit, so callers either own a
+    transaction (:func:`_reinforce_all`) or are already inside one.
     """
     now = _now()
     with_retry(lambda: conn.execute(
         "UPDATE memories SET decay_score = 1.0, last_accessed = ? WHERE id = ?",
         (now, mem_id),
     ))
-    with_retry(lambda: conn.commit())
+
+
+def _reinforce_all(conn: "sqlite3.Connection", ids: list[str]) -> None:
+    """Reinforce every hit of a search in one transaction.
+
+    Per-hit reinforcement used to mean one commit per result — 20+ write
+    transactions (and 20+ lock acquisitions) for a single hybrid query, which
+    starved concurrent captures far more than the write it was recording.
+    """
+    if not ids:
+        return
+
+    def work() -> None:
+        now = _now()
+        for mem_id in ids:
+            conn.execute(
+                "UPDATE memories SET decay_score = 1.0, last_accessed = ? "
+                "WHERE id = ?",
+                (now, mem_id),
+            )
+
+    run_in_write_transaction(conn, work)
 
 
 def compute_decay_score(
@@ -715,7 +767,7 @@ def run_decay(
     conn: "sqlite3.Connection",
     half_life: float = HALF_LIFE_HOURS,
 ) -> int:
-    """Compute and update decay scores for all active entries.
+    """Compute and update decay scores for every entry (superseded ones too).
 
     Returns the number of entries updated.
     """
@@ -724,24 +776,31 @@ def run_decay(
         ""
     ).fetchall()
 
-    updates: list[tuple[float, str]] = []
+    updates: list[tuple[float, str, float]] = []
     for row in rows:
         new_score = compute_decay_score(
             row["decay_score"], row["last_accessed"], half_life,
         )
         if new_score != row["decay_score"]:
-            updates.append((new_score, row["id"]))
+            updates.append((new_score, row["id"], row["decay_score"]))
 
-    if updates:
-        def apply_decay() -> None:
-            for new_score, mem_id in updates:
-                conn.execute(
-                    "UPDATE memories SET decay_score = ? WHERE id = ?",
-                    (new_score, mem_id),
-                )
+    if not updates:
+        return 0
 
-        run_in_write_transaction(conn, apply_decay)
-    return len(updates)
+    def apply_decay() -> int:
+        changed = 0
+        for new_score, mem_id, previous in updates:
+            # Compare-and-set: a capture or query that reinforced this row
+            # between the read and the write must win, not be clobbered by a
+            # score computed from the old one.
+            changed += conn.execute(
+                "UPDATE memories SET decay_score = ? "
+                "WHERE id = ? AND decay_score = ?",
+                (new_score, mem_id, previous),
+            ).rowcount
+        return changed
+
+    return run_in_write_transaction(conn, apply_decay)
 
 
 def store_stats(conn: "sqlite3.Connection") -> dict[str, Any]:

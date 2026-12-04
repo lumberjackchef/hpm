@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -414,6 +415,85 @@ def test_identical_capture_across_a_held_lock_merges_instead_of_duplicating(tmp_
     stored = lane_b.execute("SELECT source, tags FROM memories").fetchone()
     assert json.loads(stored["source"]) == ["hermes", "pi"]
     assert json.loads(stored["tags"]) == ["a", "b"]
+
+
+def test_merge_refreshes_last_accessed_so_decay_does_not_evict_it(conn):
+    """A merged capture is fresh evidence: decay must not treat it as stale."""
+    vec = np.zeros(384, dtype=np.float32)
+    mem_id = db.insert_memory(conn, content="first capture", embedding=vec)
+    conn.execute(
+        "UPDATE memories SET last_accessed = '2020-01-01T00:00:00Z' WHERE id = ?",
+        (mem_id,),
+    )
+    conn.commit()
+
+    db.insert_memory(conn, content="re-captured fact", embedding=vec, source="pi")
+
+    row = db.get_memory_by_id(conn, mem_id)
+    assert row["content"] == "re-captured fact"
+    assert row["last_accessed"] is not None
+    assert row["last_accessed"].startswith(str(datetime.now(timezone.utc).year))
+    db.run_decay(conn)
+    decayed = db.get_memory_by_id(conn, mem_id)["decay_score"]
+    assert decayed > 0.99, f"a just-merged row decayed to {decayed}"
+    assert db.store_stats(conn)["entries_below_eviction"] == 0
+
+
+def test_write_transaction_rejects_a_work_that_commits(conn):
+    """A unit that commits behind the helper's back must fail loudly."""
+    def leaky() -> None:
+        conn.execute(
+            "INSERT INTO memories (id, content, timestamp) "
+            "VALUES ('leak', 'x', '2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+
+    with pytest.raises(RuntimeError, match="committed the transaction"):
+        db.run_in_write_transaction(conn, leaky)
+
+    # The escaped row is committed rather than silently attributed to the unit;
+    # the point of the guard is that this can be seen, not that it is undone.
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
+
+
+def test_query_reinforces_all_hits_in_one_transaction(conn):
+    """A search must not open one write transaction per hit."""
+    rng = np.random.default_rng(7)
+    for i in range(5):
+        vec = rng.random(384).astype(np.float32)
+        db.insert_memory(conn, content=f"hit {i}", embedding=vec)
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 5
+
+    begun: list[str] = []
+
+    class Counter:
+        def __init__(self, inner):
+            self._conn = inner
+
+        def execute(self, sql, params=()):
+            if sql.strip().upper().startswith("BEGIN"):
+                begun.append(sql)
+            return self._conn.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    results = db.query_vector(Counter(conn), rng.random(384).astype(np.float32), limit=5)
+    assert len(results) == 5
+    assert len(begun) == 1, f"{len(begun)} write transactions for one search"
+    assert not conn.in_transaction
+
+
+def test_legacy_non_json_tags_do_not_break_reads_or_capture(conn):
+    """A comma-list tags column (hand-edited v1 row) stays usable."""
+    vec = np.zeros(384, dtype=np.float32)
+    mem_id = db.insert_memory(conn, content="legacy tags", embedding=vec)
+    conn.execute("UPDATE memories SET tags = 'project:hpm,topic:db' WHERE id = ?", (mem_id,))
+    conn.commit()
+
+    assert db.get_memory_by_id(conn, mem_id)["tags"] == ["project:hpm", "topic:db"]
+    db.insert_memory(conn, content="merged into legacy", embedding=vec, source="pi", tags=["x"])
+    assert db.get_memory_by_id(conn, mem_id)["tags"] == ["project:hpm", "topic:db", "x"]
 
 
 def test_merge_failure_rolls_back_the_row_update(conn):

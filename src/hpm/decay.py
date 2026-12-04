@@ -104,23 +104,28 @@ def run_spot_check(
 
     # Apply adjustments in one transaction — every LLM rating is already in, so
     # the write lock is held for the UPDATEs only.
-    updates: list[tuple[float, str, int]] = []
+    updates: list[tuple[float, str, int, float]] = []
     for i, e in enumerate(entries, 1):
         adj = adjustments.get(i, 0)
         if adj != 0:
-            updates.append((max(0.0, min(1.0, e["decay_score"] + adj)), e["id"], i))
+            updates.append(
+                (max(0.0, min(1.0, e["decay_score"] + adj)), e["id"], i, e["decay_score"])
+            )
 
     if updates:
         def apply_adjustments() -> None:
-            for new_score, entry_id, _ in updates:
+            for new_score, entry_id, _, previous in updates:
+                # Compare-and-set: the LLM window is seconds long, so a capture
+                # or query that reinforced this row in the meantime must win.
                 conn.execute(
-                    "UPDATE memories SET decay_score = ? WHERE id = ?",
-                    (new_score, entry_id),
+                    "UPDATE memories SET decay_score = ? "
+                    "WHERE id = ? AND decay_score = ?",
+                    (new_score, entry_id, previous),
                 )
 
         run_in_write_transaction(conn, apply_adjustments)
 
-    for new_score, _, i in updates:
+    for new_score, _, i, _ in updates:
         entries[i - 1]["decay_score"] = new_score
         entries[i - 1]["_rating_adjustment"] = adjustments[i]
 
