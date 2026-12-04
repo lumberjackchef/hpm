@@ -222,7 +222,7 @@ All Phase 1, 2, 4, and 5 features are implemented, plus Wiki Layer Phase A:
 
 ### Phase 2 — Enhancement ✓
 - [x] `hpm answer` — full recall: hybrid → reranker → cited answer
-- [x] Cross-encoder reranker (optional, `pip install hpm[reranker]`)
+- [x] Cross-encoder reranker (optional, `pip install -e '.[reranker]'`)
 - [x] MCP server with `memory-find`, `memory-save`, `memory-capture` tools
 - [x] `hpm_mcp_server.py` — stdio JSON-RPC for Hermes and Claude Code
 
@@ -386,8 +386,10 @@ calling `memory-find` — future: automatic pre-injection from the wiki index.
 - **Context:** Cross-encoders are more accurate than bi-encoders for
   re-ranking but use ~200MB RAM and load slowly.
 - **Decision:** Load the reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`)
-  on demand when `hpm answer` or `memory-find` is called, then unload.
-  Optional dependency: `pip install hpm[reranker]`.
+  on demand when `hpm answer`, `hpm wiki compile` (also reached by `hpm wiki sync`)
+  or the MCP `memory-find` tool is called, then unload. If the module is absent or
+  fails to import, Tier 2 returns the raw Tier 1 hybrid order and logs one warning
+  per process. Optional dependency: `pip install -e '.[reranker]'`.
 - **Consequences:** +Low baseline memory (~50MB without reranker). —200ms
   transient load penalty on first answer call per process.
 
