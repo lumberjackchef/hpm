@@ -109,17 +109,27 @@ is **prefix-safe**: it advances past every turn that was captured (or
 deliberately skipped as too short) and stops in front of the first turn that
 failed. A failed capture is therefore retried on its own — the turns before it
 are never re-summarized, and the turns after it wait instead of being captured
-now and captured again on the retry. A user message still waiting for its reply
-is not part of a turn, so its id is never consumed and the pair is picked up on
-a later poll.
+now and captured again on the retry. Messages are read and the cursor keyed by
+message id: a clock step that inverts two timestamps cannot mispair a turn or
+leave an id behind the watermark uncaptured. The newest unanswered user message
+is not part of a turn, so it is not consumed by the cursor and its pair is
+picked up on a later poll.
 
 `capture_turn_to_memory` reports a deliberate skip by returning `None` and a
-failure by raising; the cursor rule keys on exactly that distinction.
+failure by raising; the cursor rule keys on exactly that distinction. A turn
+longer than `TURN_MAX_CHARS` (20k) is truncated head-and-tail before
+summarization: a pasted log would otherwise be rejected by the provider on
+every attempt, which parks the session.
+
 Consecutive failures back off per session from 60s to 1800s, held in memory by
 the running poll loop, so an expired API key costs one request per window
-instead of one per poll. Each attempt logs a warning naming the session, the
-held cursor position and the retry delay, and the next success logs the
-recovery.
+instead of one per poll. Each attempt logs a warning with the redacted cause
+(`_describe`, contract #7), the session, the held cursor position and the retry
+delay; the recovery logs one warning. Retries are rate-limited, not abandoned:
+there is no attempt cap and no dead-letter, so a turn that fails on its own
+content keeps that session parked at one attempt per window. Because the budget
+lives in the process, a restart retries immediately, and a parked session is
+visible only in the sidecar log — `hpm status` reports store statistics.
 
 ---
 

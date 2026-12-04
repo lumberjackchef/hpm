@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -34,6 +35,16 @@ POLL_INTERVAL = 5.0  # seconds between polls
 RETRY_BASE_SECONDS = 60.0
 RETRY_MAX_SECONDS = 1800.0
 
+# A single turn can be far too large for the provider to accept (a pasted log, a
+# long stack trace), and re-sending it verbatim every window would park the
+# session's capture forever. Summarization is a condensation anyway, so the
+# payload is capped.
+TURN_MAX_CHARS = 20_000
+
+# How long a failure record is kept after its last attempt before it is dropped,
+# so a months-long daemon does not accumulate entries for dead sessions.
+STALE_FAILURE_SECONDS = RETRY_MAX_SECONDS * 48
+
 
 @dataclass(frozen=True)
 class Failure:
@@ -46,29 +57,65 @@ class Failure:
 
 def _next_failure(previous: Failure | None, exc: BaseException, now: float) -> Failure:
     """Return the failure record for an attempt made at *now*."""
+    from .rerank import _describe  # local: Tier 2's redaction, shared (contract #7)
+
     attempts = 1 if previous is None else previous.attempts + 1
-    delay = min(RETRY_BASE_SECONDS * 2 ** (attempts - 1), RETRY_MAX_SECONDS)
-    return Failure(attempts, now + delay, f"{type(exc).__name__}: {exc}")
+    # Cap the exponent before evaluating it: `2 ** 1024` raises OverflowError
+    # *inside* the failure handler, which would abort the poll on every retry
+    # and re-arm the very loop this budget exists to stop.
+    delay = min(RETRY_BASE_SECONDS * 2 ** min(attempts - 1, 8), RETRY_MAX_SECONDS)
+    # Exception text from a provider or proxy can carry `user:pass@` and query
+    # strings, and this line lands in journals; full detail stays in the DEBUG
+    # traceback at the call site.
+    return Failure(attempts, now + delay, _describe(exc))
 
 
 # ── Cursor management ────────────────────────────────────────────────────
 
 
 def _load_cursor() -> dict[str, int]:
-    """Load the last-seen message ID per session from the cursor file."""
-    if CURSOR_FILE.exists():
-        try:
-            data: dict[str, int] = json.loads(CURSOR_FILE.read_text())
-            return data
-        except (json.JSONDecodeError, OSError):
-            return {}
-    return {}
+    """Load the last-seen message ID per session from the cursor file.
+
+    A cursor is the only record of capture progress, so a value that is not an
+    integer (hand-edited, restored from another machine) is dropped with a
+    warning instead of silently excluding that session's messages forever
+    (`m.id > '2'` is NULL, which reads as "no new messages").
+    """
+    if not CURSOR_FILE.exists():
+        return {}
+    try:
+        data = json.loads(CURSOR_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("ignoring malformed cursor file %s", CURSOR_FILE)
+        return {}
+
+    cursor = {
+        str(sid): mid
+        for sid, mid in data.items()
+        if isinstance(mid, int) and not isinstance(mid, bool)
+    }
+    if len(cursor) != len(data):
+        logger.warning(
+            "ignoring %d malformed cursor value(s) in %s",
+            len(data) - len(cursor),
+            CURSOR_FILE,
+        )
+    return cursor
 
 
 def _save_cursor(cursor: dict[str, int]) -> None:
-    """Persist the cursor."""
+    """Persist the cursor atomically.
+
+    A torn write (kill, full disk) reads back as an empty cursor and would
+    re-summarize every turn ever seen, so the new file is written beside the
+    old one and swapped in.
+    """
     CURSOR_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CURSOR_FILE.write_text(json.dumps(cursor, indent=2))
+    tmp = CURSOR_FILE.with_name(CURSOR_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(cursor, indent=2))
+    os.replace(tmp, CURSOR_FILE)
 
 
 # ── State DB reading ─────────────────────────────────────────────────────
@@ -106,7 +153,7 @@ def get_latest_messages(
                  AND m.id > ?
                  AND m.role IN ('user', 'assistant')
                  AND m.active = 1
-               ORDER BY m.timestamp""",
+               ORDER BY m.id""",
             (sess["title"], sid, last_id),
         ).fetchall()
         all_results.extend(dict(r) for r in rows)
@@ -179,6 +226,18 @@ def capture_turn_to_memory(
     if len(turn_text.strip()) < 20:
         logger.debug("skipping short turn (session=%s)", session_id)
         return None
+    if len(turn_text) > TURN_MAX_CHARS:
+        # Keep the head and the tail: a pasted log in the middle is exactly what
+        # makes the provider reject the request, and rejecting it forever parks
+        # the session (see the retry budget above).
+        logger.info(
+            "truncating %d-char turn to %d for session %s",
+            len(turn_text),
+            TURN_MAX_CHARS,
+            session_id,
+        )
+        half = TURN_MAX_CHARS // 2
+        turn_text = turn_text[:half] + "\n[... truncated ...]\n" + turn_text[-half:]
 
     close_on_exit = conn is None
     local_conn = conn or db_module.get_connection()
@@ -206,14 +265,18 @@ def capture_turn_to_memory(
             tags=tags or None,
         )
 
-        # Best-effort trail: returns None when the line could not be written and
-        # must not be read as the capture result — `mem_id` above already is.
-        daily.append_to_daily_log(
-            content=summary,
-            source=config.SOURCE,
-            session_id=session_id,
-            tags=tags or None,
-        )
+        # Best-effort trail (contract #9): the memory above is committed, so a
+        # trail failure must not raise — the cursor would hold and the turn
+        # would be re-summarized and captured again.
+        try:
+            daily.append_to_daily_log(
+                content=summary,
+                source=config.SOURCE,
+                session_id=session_id,
+                tags=tags or None,
+            )
+        except Exception:
+            logger.warning("trail append failed after capture %s; memory kept", mem_id)
 
         logger.info("captured %s for session %s", mem_id, session_id)
         return mem_id
@@ -312,7 +375,7 @@ def _log_wiki_summary() -> None:
 
 def _poll_once(
     cursor: dict[str, int],
-    failures: dict[str, Failure] | None = None,
+    failures: dict[str, Failure],
     now: float | None = None,
 ) -> None:
     """Execute a single poll cycle. Uses one DB connection for all captures.
@@ -332,8 +395,6 @@ def _poll_once(
 
     if now is None:
         now = time.monotonic()
-    if failures is None:
-        failures = {}
 
     state_conn = get_state_connection()
     try:
@@ -353,6 +414,8 @@ def _poll_once(
     # for the held one — capturing them now would duplicate them on the retry.
     blocked: set[str] = set()
 
+    advanced = False
+
     # Use a single hpm connection for all captures in this cycle
     hpm_conn = db_module.get_connection()
     db_module.init_db(hpm_conn)
@@ -368,7 +431,7 @@ def _poll_once(
                 continue
 
             try:
-                capture_turn_to_memory(
+                captured = capture_turn_to_memory(
                     turn.user_content,
                     turn.assistant_content,
                     sid,
@@ -379,6 +442,10 @@ def _poll_once(
                 failure = _next_failure(failure, exc, now)
                 failures[sid] = failure
                 blocked.add(sid)
+                # Traceback at DEBUG only: the exception text can carry a
+                # credential-bearing URL, and `failure.error` is the redacted
+                # form of it (contract #7).
+                logger.debug("capture failed for session %s", sid, exc_info=exc)
                 logger.warning(
                     "capture failed for session %s (attempt %d, cursor held at %d):"
                     " %s — retry in %ds",
@@ -387,18 +454,32 @@ def _poll_once(
                     cursor.get(sid, 0),
                     failure.error,
                     round(failure.retry_at - now),
-                    exc_info=exc,
                 )
                 continue
 
             if failure is not None:
-                logger.info("capture recovered for session %s", sid)
                 failures.pop(sid, None)
+                if captured is not None:
+                    logger.warning(
+                        "capture recovered for session %s after %d failed attempt(s)",
+                        sid,
+                        failure.attempts,
+                    )
 
-            cursor[sid] = max(cursor.get(sid, 0), turn.last_message_id)
+            position = max(cursor.get(sid, 0), turn.last_message_id)
+            if position != cursor.get(sid, 0):
+                cursor[sid] = position
+                advanced = True
     finally:
         hpm_conn.close()
         # Persist per-turn progress even if something unexpected escapes: a
-        # captured turn must not be paid for twice.
-        _save_cursor(cursor)
+        # captured turn must not be paid for twice. Polls that advanced nothing
+        # (a backoff window) do not touch the file.
+        if advanced:
+            _save_cursor(cursor)
+
+    # A session that stopped producing turns would otherwise keep its record
+    # (and its exception text) for the life of the daemon.
+    for stale in [s for s, f in failures.items() if f.retry_at + STALE_FAILURE_SECONDS < now]:
+        del failures[stale]
 
