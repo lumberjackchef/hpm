@@ -2,12 +2,19 @@
 
 Loads the model transiently on query, re-ranks candidates, then unloads.
 Peak memory: ~200 MB while loaded, freed after each query.
+
+``sentence-transformers`` is an optional extra. Reranking is a quality
+enhancement, never a prerequisite: when it is unavailable the recall pipeline
+runs on raw Tier 1 hybrid order instead of failing.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover - import-time only
+    from sentence_transformers import CrossEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -20,33 +27,56 @@ RERANK_CANDIDATES = 10
 # How many to keep after reranking
 RERANK_KEEP = 5
 
+# Install hint. This project is installed from a checkout, and the PyPI name
+# ``hpm`` belongs to an unrelated package — never recommend ``pip install hpm``.
+RERANKER_INSTALL_HINT = "pip install -e '.[reranker]' (or: pip install sentence-transformers)"
+
 # Singleton management
-_reranker: Any | None = None
+_reranker: CrossEncoder | None = None
 
-# Flipped once the absent-extra warning has fired. The MCP server is a
-# long-lived process that reranks on every `memory_answer` call, so warning per
-# call would emit one identical line per request forever.
-_warned_absent = False
+# Flipped once the "reranking unavailable" warning has fired. The MCP server
+# reranks on every ``memory-find`` request in a process that lives for the whole
+# session, so warning per call would emit one identical line per request.
+_warned_unavailable = False
 
 
-def _get_reranker() -> Any | None:
+def _warn_unavailable(exc: BaseException) -> None:
+    """Log why reranking is off — once per process."""
+    global _warned_unavailable
+    if _warned_unavailable:
+        return
+    _warned_unavailable = True
+
+    if isinstance(exc, ModuleNotFoundError) and exc.name == "sentence_transformers":
+        logger.warning(
+            "sentence-transformers is not installed — reranking disabled. Install with: %s",
+            RERANKER_INSTALL_HINT,
+        )
+    else:
+        # Installed but unusable (missing libtorch, ABI mismatch, renamed
+        # symbol): reporting "not installed" would send the operator to pip for a
+        # problem pip cannot fix.
+        logger.warning(
+            "sentence-transformers failed to import (%s: %s) — reranking disabled. "
+            "Repair the install with: %s",
+            type(exc).__name__,
+            exc,
+            RERANKER_INSTALL_HINT,
+        )
+
+
+def _get_reranker() -> CrossEncoder | None:
     """Load the cross-encoder model (lazy, transient).
 
-    Returns ``None`` if ``sentence-transformers`` is not installed (the
-    ``reranker`` optional dependency), in which case the caller skips
-    reranking and returns raw hybrid-search results.
+    Returns ``None`` when the ``reranker`` extra is absent or broken, in which
+    case the caller returns raw hybrid-search results instead of failing.
     """
-    global _reranker, _warned_absent
+    global _reranker
 
     try:
         from sentence_transformers import CrossEncoder
-    except ImportError:
-        if not _warned_absent:
-            _warned_absent = True
-            logger.warning(
-                "sentence-transformers not installed — reranking disabled. "
-                "Install with: pip install 'hpm[reranker]'"
-            )
+    except Exception as exc:  # an optional extra must never take down recall
+        _warn_unavailable(exc)
         return None
 
     if _reranker is None:
@@ -76,8 +106,10 @@ def rerank(
         keep: How many top results to return.
 
     Returns:
-        Candidates sorted by relevance (most relevant first), each with
-        a ``rerank_score`` field added.
+        The ``keep`` most relevant candidates. Normally sorted by relevance
+        with a ``rerank_score`` field added; when the reranker is unavailable
+        the input order (Tier 1 hybrid order) is preserved and no score is
+        added.
     """
     if not candidates:
         return []
@@ -87,7 +119,7 @@ def rerank(
         logger.debug("reranker unavailable — returning raw candidates")
         return candidates[:keep]
 
-    pairs: list[tuple[str, str]] = [(query, str(c["content"])) for c in candidates]
+    pairs: list[Any] = [(query, str(c["content"])) for c in candidates]
     scores = model.predict(pairs, show_progress_bar=False)
 
     for i, c in enumerate(candidates):
