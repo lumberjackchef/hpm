@@ -387,9 +387,11 @@ calling `memory-find` — future: automatic pre-injection from the wiki index.
   re-ranking but use ~200MB RAM and load slowly.
 - **Decision:** Load the reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`)
   on demand when `hpm answer`, `hpm wiki compile` (also reached by `hpm wiki sync`)
-  or the MCP `memory-find` tool is called, then unload. If the module is absent or
-  fails to import, Tier 2 returns the raw Tier 1 hybrid order and logs one warning
-  per process. Optional dependency: `pip install -e '.[reranker]'`.
+  or the MCP `memory-find` tool is called, then unload. If the module is absent,
+  fails to import, or the model cannot be loaded or scored, Tier 2 returns the raw
+  Tier 1 hybrid order and logs one warning per process; import and load failures
+  are sticky for the process, a failed scoring pass is retried on the next query.
+  Optional dependency: `pip install -e '.[reranker]'`.
 - **Consequences:** +Low baseline memory (~50MB without reranker). —200ms
   transient load penalty on first answer call per process.
 
