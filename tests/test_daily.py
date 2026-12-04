@@ -25,12 +25,10 @@ def test_append_to_daily_log_creates_file(tmp_log_dir):
         log_dir=str(tmp_log_dir),
     )
 
-    # Inject the override
-    # Actually, the function reads from config.DAILY_LOG which is set from env.
-    # Let me just verify the file was created by checking the return path.
     assert file_path is not None
     p = Path(file_path)
     assert p.exists()
+    assert p.parent == tmp_log_dir
     content = p.read_text()
     assert "Test memory entry" in content
     assert "hermes" in content

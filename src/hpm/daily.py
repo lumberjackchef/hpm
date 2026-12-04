@@ -6,6 +6,7 @@ as a plain-text backup and audit trail.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,10 +51,15 @@ def append_to_daily_log(
 
 
 def _resolve_log_dir(override: str | None = None) -> Path:
-    """Return the daily log directory path."""
+    """Return the daily log directory path.
+
+    ``HPM_DAILY_LOG`` is read on every call (as ``HPM_DB_PATH`` is in
+    ``db._default_db_path``) so a caller can redirect the audit trail for the
+    life of the process; ``config.DAILY_LOG`` is only the import-time fallback.
+    """
     if override:
         return Path(override)
-    env_path = config.DAILY_LOG
+    env_path = os.environ.get("HPM_DAILY_LOG") or config.DAILY_LOG
     # If it's a file path, use its parent
     p = Path(env_path)
     if p.suffix == ".md" or not p.exists() and p.suffix:
