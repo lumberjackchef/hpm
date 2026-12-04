@@ -47,44 +47,45 @@ def test_build_turns_no_pending():
     messages = [
         {"session_id": "s1", "role": "user", "content": "hello", "session_title": "Test"},
     ]
-    assert sidecar.build_turns(messages, {}) == []
+    assert sidecar.build_turns(messages) == []
 
 
 def test_build_turns_user_assistant_pair():
     """Creates a turn from a user→assistant pair."""
     messages = [
-        {"session_id": "s1", "role": "user", "content": "hello", "session_title": "Test"},
-        {"session_id": "s1", "role": "assistant", "content": "hi there", "session_title": "Test"},
+        {"id": 1, "session_id": "s1", "role": "user", "content": "hello", "session_title": "Test"},
+        {"id": 2, "session_id": "s1", "role": "assistant", "content": "hi there", "session_title": "Test"},
     ]
-    turns = sidecar.build_turns(messages, {})
+    turns = sidecar.build_turns(messages)
     assert len(turns) == 1
-    sess_id, title, user_content, assistant_content = turns[0]
-    assert sess_id == "s1"
-    assert title == "Test"
-    assert user_content == "hello"
-    assert assistant_content == "hi there"
+    turn = turns[0]
+    assert turn.session_id == "s1"
+    assert turn.session_title == "Test"
+    assert turn.user_content == "hello"
+    assert turn.assistant_content == "hi there"
+    assert turn.last_message_id == 2
 
 
 def test_build_turns_multiple_sessions():
     """Handles interleaved messages from different sessions."""
     messages = [
-        {"session_id": "s1", "role": "user", "content": "q1", "session_title": ""},
-        {"session_id": "s2", "role": "user", "content": "q2", "session_title": ""},
-        {"session_id": "s1", "role": "assistant", "content": "a1", "session_title": ""},
-        {"session_id": "s2", "role": "assistant", "content": "a2", "session_title": ""},
+        {"id": 1, "session_id": "s1", "role": "user", "content": "q1", "session_title": ""},
+        {"id": 2, "session_id": "s2", "role": "user", "content": "q2", "session_title": ""},
+        {"id": 3, "session_id": "s1", "role": "assistant", "content": "a1", "session_title": ""},
+        {"id": 4, "session_id": "s2", "role": "assistant", "content": "a2", "session_title": ""},
     ]
-    turns = sidecar.build_turns(messages, {})
+    turns = sidecar.build_turns(messages)
     assert len(turns) == 2
 
 
 def test_build_turns_skips_empty_content():
     """Skips user or assistant messages with empty content."""
     messages = [
-        {"session_id": "s1", "role": "user", "content": "real question", "session_title": ""},
-        {"session_id": "s1", "role": "assistant", "content": "", "session_title": ""},
-        {"session_id": "s1", "role": "assistant", "content": "actual answer", "session_title": ""},
+        {"id": 1, "session_id": "s1", "role": "user", "content": "real question", "session_title": ""},
+        {"id": 2, "session_id": "s1", "role": "assistant", "content": "", "session_title": ""},
+        {"id": 3, "session_id": "s1", "role": "assistant", "content": "actual answer", "session_title": ""},
     ]
-    turns = sidecar.build_turns(messages, {})
+    turns = sidecar.build_turns(messages)
     # The assistant response with content should match with the pending user
     assert len(turns) == 1
-    assert turns[0][3] == "actual answer"
+    assert turns[0].assistant_content == "actual answer"

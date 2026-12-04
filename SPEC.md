@@ -100,7 +100,42 @@ directory, full disk, unencodable path) the memory is still stored and the
 capture still reports success, with one warning per distinct failure cause.
 New trail directories are created `0700` and new day files `0600`; existing
 files keep their mode. The sidecar advances its cursor on a trail-only
-failure rather than re-summarizing the turn.
+failure rather than re-summarizing the turn (see §8).
+
+### 8. Sidecar Capture Cursor
+
+The sidecar captures each user→assistant turn at most once per poll cycle, so
+its per-session cursor is **prefix-safe**: it advances past every turn that was captured (or
+deliberately skipped as too short) and stops in front of the first turn that
+failed. A failed capture is therefore retried on its own — the turns before it
+are never re-summarized, and the turns after it wait instead of being captured
+now and captured again on the retry. Messages are read and the cursor keyed by
+message id: a clock step that inverts two timestamps cannot mispair a turn or
+leave an id behind the watermark uncaptured. The newest unanswered user message
+is not part of a turn, so it is not consumed by the cursor and its pair is
+picked up on a later poll.
+
+`capture_turn_to_memory` reports a deliberate skip by returning `None` and a
+failure by raising; the cursor rule keys on exactly that distinction. A turn
+longer than `TURN_MAX_CHARS` (20k) is truncated head-and-tail before
+summarization: a pasted log would otherwise be rejected by the provider on
+every attempt, which parks the session.
+
+Delivery is at-least-once across a hard crash: the memory is committed before
+the cursor is saved, so a kill in that window re-summarizes the turn on restart.
+Dedup collapses the memory row, but the provider call and the audit-trail line
+repeat. The cursor file is replaced atomically, so a torn write cannot move it
+backwards.
+
+Consecutive failures back off per session from 60s to 1800s, held in memory by
+the running poll loop, so an expired API key costs one request per window
+instead of one per poll. Each attempt logs a warning with the redacted cause
+(`_describe`, contract #7), the session, the held cursor position and the retry
+delay; the recovery logs one warning. Retries are rate-limited, not abandoned:
+there is no attempt cap and no dead-letter, so a turn that fails on its own
+content keeps that session parked at one attempt per window. Because the budget
+lives in the process, a restart retries immediately, and a parked session is
+visible only in the sidecar log — `hpm status` reports store statistics.
 
 ---
 

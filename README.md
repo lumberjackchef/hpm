@@ -68,7 +68,7 @@ restarts; a load or scoring failure pauses Tier 2 for 60s and is retried.
 
 ### Auto-Capture (Sidecar)
 
-The sidecar (`hpm sidecar`) polls `~/.hermes/state.db` — the SQLite session store Hermes uses internally. It detects new user→assistant message pairs, summarizes them, embeds them, and stores them. A JSON cursor file tracks position so it survives restarts.
+The sidecar (`hpm sidecar`) polls `~/.hermes/state.db` — the SQLite session store Hermes uses internally. It detects new user→assistant message pairs, summarizes them, embeds them, and stores them. A JSON cursor file tracks position so it survives restarts. The cursor only advances past turns that were captured: a failed turn is retried on its own with an exponential backoff (60s → 30min, rate-limited but never abandoned), so one bad turn never re-summarizes the ones before it.
 
 ### Dedup & Coherence
 
