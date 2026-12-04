@@ -1,11 +1,12 @@
 """Daily markdown log writer.
 
-Appends captured memories to ``~/.hermes/memories/daily/YYYY-MM-DD.md``
+Appends captured memories to ``~/.hpm/daily/YYYY-MM-DD.md``
 as a plain-text backup and audit trail.
 """
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,14 +51,18 @@ def append_to_daily_log(
 
 
 def _resolve_log_dir(override: str | None = None) -> Path:
-    """Return the daily log directory path."""
+    """Return the daily log directory path.
+
+    ``HPM_DAILY_LOG`` is read on every call (the way ``HPM_DB_PATH`` is read in
+    ``db._default_db_path``); when it is unset the canonical
+    ``config.DAILY_LOG_DIR`` applies. A value that carries a suffix and is not
+    an existing directory names a file (``trail.md``), so its parent is the
+    directory; anything else is taken as the directory itself.
+    """
     if override:
         return Path(override)
-    env_path = config.DAILY_LOG
-    # If it's a file path, use its parent
-    p = Path(env_path)
-    if p.suffix == ".md" or not p.exists() and p.suffix:
+    env_path = os.environ.get("HPM_DAILY_LOG") or config.DAILY_LOG_DIR
+    p = Path(env_path).expanduser()
+    if p.suffix and not p.is_dir():
         return p.parent
-    if not p.suffix:
-        return p
-    return p.parent
+    return p

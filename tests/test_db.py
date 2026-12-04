@@ -521,22 +521,15 @@ def test_get_memory_by_id_not_found(conn):
     assert db.get_memory_by_id(conn, "nonexistent-uuid") is None
 
 
-def test_default_db_path():
+def test_default_db_path(monkeypatch, tmp_path):
     """Default DB path uses HPM_DB_PATH env var when set."""
-    import os
+    target = tmp_path / "custom" / "memories.db"
+    monkeypatch.setenv("HPM_DB_PATH", str(target))
 
-    os.environ["HPM_DB_PATH"] = "/tmp/test-hpm/memories.db"
-    try:
-        path = db._default_db_path()
-        assert path == "/tmp/test-hpm/memories.db"
-        # Ensure parent dir was created
-        assert Path("/tmp/test-hpm").exists()
-    finally:
-        del os.environ["HPM_DB_PATH"]
-        # Clean up
-        import shutil
-
-        shutil.rmtree("/tmp/test-hpm", ignore_errors=True)
+    path = db._default_db_path()
+    assert path == str(target)
+    # Ensure parent dir was created
+    assert target.parent.exists()
 
 
 def test_hybrid_search_returns_results(conn):
