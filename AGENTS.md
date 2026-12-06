@@ -148,6 +148,7 @@ Phase 6 is proposed — see `planned/DEFERRED_OPTIMIZATIONS.md#phase-6-proposed-
 
 - The suite must never write into the live store. `tests/conftest.py` points `HPM_DAILY_LOG`, `HPM_DB_PATH`, `config.WIKI_DIR` and the sidecar's cursor/state paths at each test's `tmp_path`; `tests/test_isolation.py` pins that for every writer (MCP handlers, CLI, sidecar). A test line in the daily trail is indistinguishable from a real capture (contract #9), so a writer that resolves its own data path is a test bug, not a fixture inconvenience.
 - `HPM_DAILY_LOG` and `HPM_DB_PATH` are honoured at call time, so the fixtures work by environment, not by patching module constants. Constants bound at import (`sidecar.CURSOR_FILE`, `sidecar.STATE_DB`, `config.WIKI_DIR`) are patched explicitly.
+- No test may resolve a real LLM provider. A handler test that exercises summarization patches the summarizer (`hpm_mcp_server.summarize.summarize_turn`) and pins the provider call behind it to raise, so the suite is green with every vendor key unset and identical on a machine that exports one (`env -u GLM_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u OPENROUTER_API_KEY -u OPENCODE_GO_API_KEY pytest tests/ -q`). A live provider call in a test is a bug, not environment setup: it makes the result depend on the vendor's uptime and on a credential the CI machine may not have.
 
 ### Verification
 
